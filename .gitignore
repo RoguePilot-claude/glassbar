@@ -1,0 +1,7 @@
+rust/target/
+*.exe
+*.log
+*.bak
+# your own settings (a default one is written on first run)
+/Glassbar.ini
+/csharp/Glassbar.ini

@@ -1,0 +1,22 @@
+[package]
+name = "glassbar"
+version = "1.0.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "Glassbar"
+path = "src/main.rs"
+
+[dependencies]
+windows-targets = "0.52"   # import libraries for the Win32 DLLs; all bindings are hand-written in ffi.rs
+
+[build-dependencies]
+embed-manifest = "1.4"     # Win8+ manifest (needed for layered child windows) + per-monitor DPI
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
