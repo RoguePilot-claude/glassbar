@@ -231,8 +231,6 @@ impl App {
             }
             m.advance();
         }
-        if let Some(t) = self.thermal.as_mut() { t.collect(self.sampler.gpus()); }
-        let s = &self.sampler;
         self.gpu_busy.resize(s.gpu_v.len(), false);
         for (b, &v) in self.gpu_busy.iter_mut().zip(&s.gpu_v) { if v >= 1.0 { *b = true; } }
         self.read_battery();
@@ -738,8 +736,6 @@ fn slow_check(t0: Instant, what: &str) {
 }
 
 fn main() {
-    // short-lived helper that reads NVIDIA temperatures (see thermal.rs); before the single-instance check
-    if std::env::args().nth(1).as_deref() == Some("--gpu-temps") { std::process::exit(thermal::helper_main()); }
     unsafe {
         CreateMutexW(null_mut(), 1, wide("Local\\Glassbar_single_instance").as_ptr());
         if GetLastError() == 183 /* ERROR_ALREADY_EXISTS */ { return; }

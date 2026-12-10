@@ -5,14 +5,10 @@
 //!   was busy since the last read: on laptops, asking a sleeping card wakes it up (and it can't be
 //!   hot while asleep anyway). AMD / Intel graphics have no public equivalent; built-in graphics
 //!   share the CPU's thermal zone.
-//! - NVML costs ~21 MB of memory once initialised and doesn't give it back on shutdown, so it is
-//!   never loaded into Glassbar itself: a short-lived copy of Glassbar (`--gpu-temps`) reads the
-//!   cards, prints one line per card and exits (~15 ms of work). Glassbar doesn't wait for it.
+//! - NVML is loaded the first time an NVIDIA card is busy and then kept: it costs ~21 MB of memory
+//!   once initialised (and doesn't give it back on shutdown), then ~1 ms per reading.
 use crate::sampler::{GpuInfo, Pdh};
 use crate::{dbg_log, ffi::*};
-use std::io::{Read, Write};
-use std::os::windows::process::CommandExt;
-use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 const NVIDIA: u32 = 0x10DE;
@@ -29,7 +25,8 @@ pub struct Thermal {
     pdh: Pdh,
     zone_temp: isize,
     zone_passive: isize,
-    child: Option<(Child, Instant)>,
+    nvml: Option<Nvml>,
+    nvml_tried: bool,
     pub cpu_c: Option<f64>,
     pub cpu_passive: Option<f64>, // lowest % passive limit across zones (100 = not limited)
     pub gpus: Vec<GpuTemp>,
@@ -41,7 +38,7 @@ impl Thermal {
         let pdh = Pdh::new();
         let zone_temp = pdh.add(r"\Thermal Zone Information(*)\Temperature");
         let zone_passive = pdh.add(r"\Thermal Zone Information(*)\% Passive Limit");
-        Thermal { pdh, zone_temp, zone_passive, child: None, cpu_c: None, cpu_passive: None, gpus: Vec::new(), read_at: None }
+        Thermal { pdh, zone_temp, zone_passive, nvml: None, nvml_tried: false, cpu_c: None, cpu_passive: None, gpus: Vec::new(), read_at: None }
     }
 
     /// `active[i]`: graphics card i was busy at some point since the last read.
@@ -61,67 +58,28 @@ impl Thermal {
             if p > 0.0 && p <= 100.0 && self.cpu_passive.is_none_or(|m| p < m) { self.cpu_passive = Some(p); }
         }
 
-        // NVIDIA cards: keep the last reading of busy cards until the helper reports new ones
-        let old = std::mem::take(&mut self.gpus);
-        for i in (0..gpus.len()).filter(|&i| gpus[i].vendor == NVIDIA) {
-            let asleep = !active.get(i).copied().unwrap_or(false);
-            let prev = old.iter().find(|g| g.adapter == i).filter(|_| !asleep);
-            self.gpus.push(GpuTemp { adapter: i, asleep, temp: prev.and_then(|p| p.temp), slowdown: prev.and_then(|p| p.slowdown), throttling: prev.is_some_and(|p| p.throttling) });
-        }
-        if self.child.is_none() && self.gpus.iter().any(|g| !g.asleep) {
-            if let Ok(exe) = std::env::current_exe() {
-                match Command::new(exe).arg("--gpu-temps").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-                    .creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */).spawn() {
-                    Ok(c) => self.child = Some((c, Instant::now())),
-                    Err(e) => dbg_log!("couldn't start the GPU temperature helper: {e}"),
+        self.gpus.clear();
+        let nvidia: Vec<usize> = (0..gpus.len()).filter(|&i| gpus[i].vendor == NVIDIA).collect();
+        for &i in &nvidia {
+            let mut t = GpuTemp { adapter: i, temp: None, slowdown: None, throttling: false, asleep: !active.get(i).copied().unwrap_or(false) };
+            if !t.asleep {
+                if !self.nvml_tried {
+                    self.nvml_tried = true;
+                    self.nvml = Nvml::load();
+                    dbg_log!("NVIDIA temperature library {}", if self.nvml.is_some() { "loaded" } else { "not available" });
+                }
+                if let Some(n) = &self.nvml {
+                    let dev = n.devices.iter().find(|(name, _)| name.eq_ignore_ascii_case(&gpus[i].name)).map(|d| d.1)
+                        .or_else(|| (nvidia.len() == 1 && n.devices.len() == 1).then(|| n.devices[0].1));
+                    if let Some(d) = dev { n.read(d, &mut t); }
                 }
             }
+            self.gpus.push(t);
         }
         self.read_at = Some(Instant::now());
         dbg_log!("temperatures: cpu {:?} C, passive limit {:?}%, gpus {:?}", self.cpu_c.map(|c| c.round()), self.cpu_passive,
             self.gpus.iter().map(|g| (g.adapter, g.temp, g.throttling, g.asleep)).collect::<Vec<_>>());
     }
-
-    /// Call every second or so: picks up the helper's result. True when temperatures changed.
-    pub fn collect(&mut self, gpus: &[GpuInfo]) -> bool {
-        let Some((child, started)) = self.child.as_mut() else { return false };
-        match child.try_wait() {
-            Ok(None) if started.elapsed().as_secs() < 10 => return false, // still running
-            Ok(None) | Err(_) => { let _ = child.kill(); let _ = child.wait(); self.child = None; dbg_log!("GPU temperature helper timed out"); return false; }
-            Ok(Some(_)) => {}
-        }
-        let mut out = String::new();
-        if let Some(o) = child.stdout.as_mut() { let _ = o.read_to_string(&mut out); }
-        self.child = None;
-        // one line per NVIDIA card: name \t temp \t slowdown \t throttling
-        let cards: Vec<(String, Option<u32>, Option<u32>, bool)> = out.lines().filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            (f.len() == 4).then(|| (f[0].to_string(), f[1].parse().ok(), f[2].parse().ok(), f[3] == "1"))
-        }).collect();
-        let nvidia = self.gpus.len();
-        for t in self.gpus.iter_mut().filter(|t| !t.asleep) {
-            let name = &gpus.get(t.adapter).map(|g| g.name.as_str()).unwrap_or("");
-            let card = cards.iter().find(|c| c.0.eq_ignore_ascii_case(name)).or_else(|| (nvidia == 1 && cards.len() == 1).then(|| &cards[0]));
-            if let Some(c) = card { t.temp = c.1; t.slowdown = c.2; t.throttling = c.3; }
-        }
-        dbg_log!("GPU temperatures from helper: {:?}", cards);
-        true
-    }
-}
-
-/// `Glassbar.exe --gpu-temps`: read every NVIDIA card once, print one line each, exit.
-pub fn helper_main() -> i32 {
-    let Some(n) = Nvml::load() else { return 1 };
-    let mut out = std::io::stdout().lock();
-    for (name, dev) in &n.devices {
-        let mut t = GpuTemp { adapter: 0, temp: None, slowdown: None, throttling: false, asleep: false };
-        n.read(*dev, &mut t);
-        let opt = |v: Option<u32>| v.map(|x| x.to_string()).unwrap_or_default();
-        let _ = writeln!(out, "{}\t{}\t{}\t{}", name.replace('\t', " "), opt(t.temp), opt(t.slowdown), t.throttling as u8);
-    }
-    let _ = out.flush();
-    unsafe { (n.shutdown)() };
-    0
 }
 
 type NvInit = unsafe extern "C" fn() -> i32;
@@ -131,7 +89,7 @@ type NvName = unsafe extern "C" fn(usize, *mut u8, u32) -> i32;
 type NvTemp = unsafe extern "C" fn(usize, u32, *mut u32) -> i32;
 type NvReasons = unsafe extern "C" fn(usize, *mut u64) -> i32;
 
-struct Nvml { shutdown: NvInit, temp: NvTemp, threshold: Option<NvTemp>, reasons: Option<NvReasons>, devices: Vec<(String, usize)> }
+struct Nvml { temp: NvTemp, threshold: Option<NvTemp>, reasons: Option<NvReasons>, devices: Vec<(String, usize)> }
 
 impl Nvml {
     fn load() -> Option<Nvml> {
@@ -140,7 +98,6 @@ impl Nvml {
             if lib == 0 { return None; }
             let f = |n: &[u8]| { let p = GetProcAddress(lib, n.as_ptr()); (p != 0).then_some(p) };
             let init: NvInit = std::mem::transmute(f(b"nvmlInit_v2\0")?);
-            let shutdown: NvInit = std::mem::transmute(f(b"nvmlShutdown\0")?);
             let count: NvCount = std::mem::transmute(f(b"nvmlDeviceGetCount_v2\0")?);
             let handle: NvHandle = std::mem::transmute(f(b"nvmlDeviceGetHandleByIndex_v2\0")?);
             let name: NvName = std::mem::transmute(f(b"nvmlDeviceGetName\0")?);
@@ -162,7 +119,7 @@ impl Nvml {
                 } else { String::new() };
                 devices.push((nm, h));
             }
-            Some(Nvml { shutdown, temp, threshold, reasons, devices })
+            Some(Nvml { temp, threshold, reasons, devices })
         }
     }
 
