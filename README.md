@@ -27,7 +27,7 @@ Almost all of that CPU time is Windows' own performance counters producing the n
 
 ## Use
 
-1. Download or build `Glassbar.exe` and put it in a folder you can write to.
+1. Download `Glassbar.exe` from [Releases](https://github.com/RoguePilot-claude/glassbar/releases/latest) (or build it) and put it in a folder you can write to.
 2. Run it. It creates `Glassbar.ini` next to itself on first run.
 3. **Right-click the graphs** for: *Edit look*, *Reload config*, *Start with Windows*, *Task Manager*, *Exit*.
    **Double-click** opens Task Manager.
@@ -61,3 +61,7 @@ cargo build --release
 ## `csharp/`
 
 The original C# / WinForms version (built with the C# compiler that ships with Windows: `csharp\build.cmd`). It has the same features and config, and uses about 4x the memory.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
