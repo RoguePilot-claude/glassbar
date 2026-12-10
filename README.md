@@ -59,10 +59,6 @@ cargo build --release
 - Windows 10, horizontal taskbar on the primary screen (it hides itself on a vertical taskbar).
 - Relies on Explorer's internal taskbar window classes, so a future Windows update could break the docking.
 
-## `csharp/`
-
-The original C# / WinForms version (built with the C# compiler that ships with Windows: `csharp\build.cmd`). It has the v1.0 features (no per-drive lines or hardware re-detection) and uses about 4x the memory.
-
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
