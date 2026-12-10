@@ -112,7 +112,8 @@ impl Renderer {
             if !self.ensure(w, h) { return; }
             let mut g = null_mut();
             if GdipGetImageGraphicsContext(self.bmp, &mut g) != 0 { return; }
-            GdipGraphicsClear(g, look.background);
+            // alpha >= 1 everywhere so the whole meter takes clicks (fully transparent pixels click through)
+            GdipGraphicsClear(g, if look.background >> 24 == 0 { 0x0100_0000 } else { look.background });
             GdipSetSmoothingMode(g, if look.antialias { 4 } else { 3 });
             GdipSetTextRenderingHint(g, 3); // AntiAliasGridFit: ClearType can't blend onto transparency
             let n = meters.len() as i32;

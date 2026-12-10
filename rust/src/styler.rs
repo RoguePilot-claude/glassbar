@@ -2,6 +2,8 @@
 //! whenever Explorer resets it. Normal look while Start/Search/Task View is open or a window is
 //! maximised / fullscreen on that taskbar's screen.
 use crate::ffi::*;
+use crate::{dbg_log, log};
+use std::sync::atomic::Ordering::Relaxed;
 use core::ffi::c_void;
 
 #[repr(C)] struct AccentPolicy { state: i32, flags: i32, color: u32, animation: i32 }
@@ -54,8 +56,14 @@ impl Styler {
     }
 
     /// WinEvent hook: foreground change (0x3), move/size end, minimise/restore...
-    pub fn on_event(&mut self, ev: u32) {
-        if ev == 0x0003 { self.shell_open = is_shell_ui(unsafe { GetForegroundWindow() }); }
+    pub fn on_event(&mut self, ev: u32, h: HWND) {
+        log::EVENTS.fetch_add(1, Relaxed);
+        dbg_log!("event {} {}", log::event_name(ev), log::describe(h));
+        if ev == 0x0003 {
+            let open = is_shell_ui(unsafe { GetForegroundWindow() });
+            if open != self.shell_open { dbg_log!("  Start/Search/Task View {}", if open { "opened" } else { "closed" }); }
+            self.shell_open = open;
+        }
         self.scan_due = true;
         self.apply();
     }
@@ -77,16 +85,21 @@ impl Styler {
 
     fn scan_maximized(&mut self) {
         self.scan_due = false;
-        self.busy_monitors.clear();
+        let before = std::mem::take(&mut self.busy_monitors);
         if self.normal_for_max {
-            let mut ctx = ScanCtx { ignore: self.ignore, busy: std::mem::take(&mut self.busy_monitors) };
+            let mut ctx = ScanCtx { ignore: self.ignore, busy: Vec::new(), why: Vec::new() };
             unsafe { EnumWindows(Some(enum_window), &mut ctx as *mut ScanCtx as isize) };
             self.busy_monitors = ctx.busy;
+            if log::on() && self.busy_monitors != before {
+                dbg_log!("  maximised/fullscreen screens {:X?} -> {:X?}", before, self.busy_monitors);
+                for w in ctx.why { dbg_log!("    because of {w}"); }
+            }
         }
     }
 
     pub fn apply(&mut self) {
         if self.state < 0 && self.applied.is_empty() { return; }
+        log::APPLIES.fetch_add(1, Relaxed);
         self.ticks = self.ticks.wrapping_add(1);
         if self.scan_due || self.ticks % 10 == 0 { self.scan_maximized(); } // also catches maximise-button clicks within ~1s
         self.find_bars();
@@ -98,11 +111,18 @@ impl Styler {
             let mon = unsafe { MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST) };
             let want = self.state >= 0 && !(self.normal_for_shell && self.shell_open) && !self.busy_monitors.contains(&mon);
             if want {
-                unsafe { set_wca(b, &mut data) };
-                if !self.applied.contains(&b) { self.applied.push(b); }
+                let ok = unsafe { set_wca(b, &mut data) };
+                if ok == 0 { dbg_log!("  SetWindowCompositionAttribute failed on taskbar 0x{b:X}"); }
+                if !self.applied.contains(&b) {
+                    self.applied.push(b);
+                    log::RESTYLES.fetch_add(1, Relaxed);
+                    dbg_log!("  taskbar 0x{b:X} -> see-through (state {})", self.state);
+                }
             } else if let Some(i) = self.applied.iter().position(|&h| h == b) {
                 self.applied.remove(i);
                 restore(b);
+                log::RESTYLES.fetch_add(1, Relaxed);
+                dbg_log!("  taskbar 0x{b:X} -> normal (Start open {}, screen busy {})", self.shell_open, self.busy_monitors.contains(&mon));
             }
         }
     }
@@ -110,8 +130,10 @@ impl Styler {
     pub fn shutdown(&mut self) { for h in std::mem::take(&mut self.applied) { restore(h); } }
 }
 
-/// Hand a taskbar back to explorer's own look.
-fn restore(h: HWND) { unsafe { PostMessageW(h, WM_THEMECHANGED, 0, 0) }; }
+/// Hand a taskbar back to explorer's own look. WM_DWMCOMPOSITIONCHANGED only makes explorer re-apply
+/// its accent; WM_THEMECHANGED (used before) re-themes the whole taskbar, and arriving mid-click it
+/// could leave the task buttons ignoring input for ~30 s until something changed the foreground.
+fn restore(h: HWND) { unsafe { PostMessageW(h, 0x031E /* WM_DWMCOMPOSITIONCHANGED */, 1, 0) }; }
 
 /// Start menu, Search and Task View windows.
 fn is_shell_ui(w: HWND) -> bool {
@@ -123,7 +145,7 @@ fn is_shell_ui(w: HWND) -> bool {
     name.starts_with("startmenuexperiencehost") || name.starts_with("search") || name.starts_with("shellexperiencehost")
 }
 
-fn process_name(w: HWND) -> String {
+pub fn process_name(w: HWND) -> String {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(w, &mut pid);
@@ -139,7 +161,7 @@ fn process_name(w: HWND) -> String {
     }
 }
 
-struct ScanCtx { ignore: HWND, busy: Vec<HANDLE> }
+struct ScanCtx { ignore: HWND, busy: Vec<HANDLE>, why: Vec<String> }
 
 unsafe extern "system" fn enum_window(w: HWND, l: isize) -> BOOL {
     let ctx = &mut *(l as *mut ScanCtx);
@@ -158,6 +180,7 @@ unsafe extern "system" fn enum_window(w: HWND, l: isize) -> BOOL {
             busy = r.left <= mi.monitor.left && r.top <= mi.monitor.top && r.right >= mi.monitor.right && r.bottom >= mi.monitor.bottom;
         }
     }
+    if busy && log::on() { ctx.why.push(format!("{} on screen 0x{mon:X}", log::describe(w))); }
     if busy && !ctx.busy.contains(&mon) { ctx.busy.push(mon); }
     1
 }

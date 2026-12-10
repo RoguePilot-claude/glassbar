@@ -30,10 +30,23 @@ Almost all of that CPU time is Windows' own performance counters producing the n
 
 1. Download `Glassbar.exe` from [Releases](https://github.com/RoguePilot-claude/glassbar/releases/latest) (or build it) and put it in a folder you can write to.
 2. Run it. It creates `Glassbar.ini` next to itself on first run.
-3. **Right-click the graphs** for: *Edit look*, *Reload config*, *Start with Windows*, *Task Manager*, *Exit*.
+3. **Right-click the graphs** for: *Edit look*, *Reload config*, *Start with Windows*, *Task Manager*, *Debug log*, *Exit*.
    **Double-click** opens Task Manager.
 
 If you were using TranslucentTB, quit it first, or set `[taskbar] style = normal` in the ini to leave the taskbar alone.
+
+### Debug log
+
+Tick **Debug log** in the right-click menu (or set `[debug] log = true`) and Glassbar writes `Glassbar.log` next to itself, with millisecond timestamps:
+
+- each time the taskbar switches between see-through and normal, and why (Start open, or which maximised/fullscreen window);
+- the window events that triggered it;
+- right-clicks on the graphs and the menu opening and closing;
+- task-button strip resizes and meter placement;
+- `SLOW:` lines whenever Glassbar's thread was busy for 30 ms or more;
+- a summary every minute.
+
+If something goes wrong, note the time and look at the lines just before it. The log rolls over to `Glassbar.old.log` at 5 MB. *Open debug log* in the menu opens it. The log includes window titles (e.g. browser tab names), so check it before sharing it.
 
 ## Build
 
@@ -48,9 +61,8 @@ cargo build --release
 
 ## How it works
 
-- **Docking**: the window is created as a child of `Shell_TrayWnd`. The task-button strip (`MSTaskSwWClass`) is narrowed to leave a gap next to the tray, and Glassbar sits in it. This is re-checked every 100 ms in case Explorer re-lays out the taskbar, and the window is recreated if Explorer restarts. *Exit* gives the space back.
-- **Transparency**: per-pixel alpha via a layered child window (needs the Windows 8+ manifest that `build.rs` embeds).
-- **Clicks**: Windows doesn't hit-test layered child windows, so clicks would fall through to the taskbar. While the cursor is over the graphs (or the menu is open), a low-level mouse hook takes right-clicks and double-clicks; it is removed as soon as the cursor leaves.
+- **Docking**: the task-button strip (`MSTaskSwWClass`) is narrowed to leave a gap next to the tray, and Glassbar's window sits in it. The window is a layered popup *owned by* `Shell_TrayWnd` and kept directly above it, not a child inside it: as a child, Explorer's taskbar thread could get stuck repainting around it and freeze the taskbar (no clicks, no redraw) for up to minutes. Position is re-checked every 100 ms in case Explorer re-lays out the taskbar, and the window is recreated if Explorer restarts. *Exit* gives the space back.
+- **Transparency and clicks**: per-pixel alpha with `UpdateLayeredWindow`. Every pixel is drawn with at least alpha 1, so the whole meter takes its own clicks (right-click menu, double-click for Task Manager).
 - **Taskbar style**: `SetWindowCompositionAttribute` accent policy, re-applied on window events and every `refresh_ms`.
 - **Data**: PDH counters (`Processor Information`, `GPU Engine`, `PhysicalDisk`, `Network Interface`); the cores, disks and adapters on screen follow the counters' instance lists. GPU adapters and their names/VRAM come from DXGI. Querying engines directly with `D3DKMTQueryStatistics` was measured and turned out more expensive than the counters on AMD drivers.
 

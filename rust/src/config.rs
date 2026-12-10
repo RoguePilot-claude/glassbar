@@ -76,6 +76,7 @@ pub struct Look {
     pub net_down: u32, pub net_up: u32, pub net_bits: bool, pub net_log: bool, pub net_min_scale: f64,
     pub net_exclude: Vec<String>,
     pub tb_style: String, pub tb_color: u32, pub tb_normal_shell: bool, pub tb_normal_max: bool, pub tb_refresh_ms: u32,
+    pub debug_log: bool,
 }
 
 impl Look {
@@ -141,6 +142,7 @@ impl Look {
             tb_normal_shell: c.bool("taskbar.normal_when_start_open", true),
             tb_normal_max: c.bool("taskbar.normal_when_maximized", true),
             tb_refresh_ms: c.int("taskbar.refresh_ms", 100, 20, 5000) as u32,
+            debug_log: c.bool("debug.log", false),
         }
     }
 }
@@ -219,4 +221,7 @@ exclude      = hamachi,vethernet,virtualbox,vmware   ; adapters to ignore (avoid
 [ram]
 label = RAM
 color = #E57373
+
+[debug]
+log = false   ; true = write what Glassbar is doing to Glassbar.log (also in the right-click menu)
 "#;

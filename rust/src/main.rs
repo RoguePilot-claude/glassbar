@@ -4,6 +4,7 @@
 
 mod config;
 mod ffi;
+mod log;
 mod render;
 mod sampler;
 mod styler;
@@ -13,29 +14,23 @@ use ffi::*;
 use render::{Meter, Renderer};
 use sampler::Sampler;
 use std::cell::{Cell, RefCell};
-use std::io::Write;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 use styler::Styler;
 
 const TIMER_LAYOUT: usize = 1;
 const TIMER_SAMPLE: usize = 2;
 const TIMER_STYLE: usize = 3;
 const WM_APP_MENU: u32 = WM_APP + 1;
-const WM_APP_ENDMENU: u32 = WM_APP + 2;
 const WM_APP_TASKMGR: u32 = WM_APP + 3;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    // read by the mouse hook without touching APP (it can fire while APP is borrowed)
     static HOST: Cell<HWND> = const { Cell::new(0) };
     static METER: Cell<HWND> = const { Cell::new(0) };
-    static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
-    static MOUSE_HOOK: Cell<HANDLE> = const { Cell::new(0) };
-    static LAST_LEFT_UP: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Run `f` on the app unless it is already borrowed (re-entrant callback) - then just skip.
@@ -45,7 +40,6 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 struct App {
     cfg_path: PathBuf,
-    log_path: PathBuf,
     cfg_time: Option<SystemTime>,
     look: Look,
     meters: Vec<Meter>,
@@ -64,11 +58,12 @@ impl App {
     fn new() -> App {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
         let cfg_path = dir.join("Glassbar.ini");
+        log::set_path(dir.join("Glassbar.log"));
         if !cfg_path.exists() { let _ = std::fs::write(&cfg_path, DEFAULT_INI); }
         let look = Look::from(&Ini::parse(""));
         let sampler = Sampler::new(&[], false, &[]);
         let mut app = App {
-            cfg_path, log_path: dir.join("Glassbar.log"), cfg_time: None, look, meters: Vec::new(), sampler,
+            cfg_path, cfg_time: None, look, meters: Vec::new(), sampler,
             renderer: Renderer::new(), styler: Styler::new(),
             taskbar: 0, bar: 0, min: 0, meter: 0, placed: RECT::default(), ticks: 0,
         };
@@ -76,11 +71,19 @@ impl App {
         app
     }
 
-    fn log(&self, msg: &str) {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.log_path) {
-            let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let _ = writeln!(f, "{secs} {msg}");
-        }
+    fn log(&self, msg: &str) { log::write(msg); }
+
+    /// First lines of a debug session: what Glassbar found and how it is set up.
+    fn log_header(&self) {
+        let l = &self.look;
+        log::write(&format!("==== Glassbar {} debug log on ====", env!("CARGO_PKG_VERSION")));
+        log::write(&format!("taskbar style {} colour #{:08X}, normal with Start {}, normal when maximised {}, refresh {} ms",
+            l.tb_style, l.tb_color, l.tb_normal_shell, l.tb_normal_max, l.tb_refresh_ms));
+        log::write(&format!("graphs {:?}, width {}, sample every {} ms", l.order, l.width, l.sample_ms));
+        let s = &self.sampler;
+        log::write(&format!("found {} cores, {} GPU(s), drives {:?}", s.cores_v.len(), s.gpu_count(),
+            s.disks.iter().map(|d| d.label.clone()).collect::<Vec<_>>()));
+        log::write(&format!("taskbar {}, task buttons {}, meter {}", log::describe(self.taskbar), log::describe(self.min), log::describe(self.meter)));
     }
 
     fn load_config(&mut self) {
@@ -95,6 +98,7 @@ impl App {
             SetTimer(host, TIMER_STYLE, self.look.tb_refresh_ms, null_mut());
         }
         let l = &self.look;
+        if log::enable(l.debug_log) { self.log_header(); } else { dbg_log!("config reloaded"); }
         self.styler.configure(&l.tb_style, l.tb_color, l.tb_normal_shell, l.tb_normal_max);
         self.placed = RECT::default(); // force re-layout + redraw
     }
@@ -147,7 +151,10 @@ impl App {
 
     fn on_sample(&mut self) {
         self.sampler.sample();
-        if self.sampler.take_layout_changed() { self.build_meters(); } // cores / disks / GPUs changed
+        if self.sampler.take_layout_changed() { // cores / disks / GPUs changed
+            dbg_log!("hardware changed: {} cores, {} GPU(s), {} drive(s)", self.sampler.cores_v.len(), self.sampler.gpu_count(), self.sampler.disks.len());
+            self.build_meters();
+        }
         let s = &self.sampler;
         let bits = self.look.net_bits;
         for m in &mut self.meters {
@@ -203,6 +210,9 @@ impl App {
             let t = std::fs::metadata(&self.cfg_path).and_then(|m| m.modified()).ok();
             if t.is_some() && t != self.cfg_time { self.load_config(); }
         }
+        if self.ticks % 600 == 0 && log::on() {
+            dbg_log!("last minute: {}", log::take_counters());
+        }
         self.ensure_docked();
     }
 
@@ -220,14 +230,18 @@ impl App {
                 self.min = if self.bar == 0 { 0 } else { FindWindowExW(self.bar, 0, wide("MSTaskSwWClass").as_ptr(), null()) };
                 if self.min == 0 { return; }
                 self.taskbar = tb;
-                // A layered child of the taskbar: per-pixel alpha over the (transparent) taskbar.
+                // A layered popup OWNED by the taskbar (not a child of it): Windows keeps it just above
+                // the taskbar in z-order (and behind fullscreen apps along with it). As a child window
+                // inside Shell_TrayWnd, explorer's taskbar thread could get stuck repainting around it,
+                // freezing the taskbar (no clicks, no redraw) for up to minutes.
                 self.meter = CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wide("GlassbarMeter").as_ptr(), wide("Glassbar").as_ptr(),
-                    WS_CHILD, 0, 0, 1, 1, tb, 0, GetModuleHandleW(null()), null_mut());
+                    WS_POPUP, 0, 0, 1, 1, tb, 0, GetModuleHandleW(null()), null_mut());
                 if self.meter == 0 { self.log("CreateWindowEx (meter) failed"); return; }
                 METER.set(self.meter);
                 self.styler.ignore = self.meter;
                 self.placed = RECT::default();
+                dbg_log!("meter window created {} in taskbar {}, task buttons {}", log::describe(self.meter), log::describe(tb), log::describe(self.min));
             }
 
             let (mut r_tb, mut r_bar, mut r_min) = (RECT::default(), RECT::default(), RECT::default());
@@ -247,13 +261,21 @@ impl App {
             let want = self.look.width.min((full - 100).max(0));
             let task_w = full - want;
             if r_min.w() != task_w {
+                dbg_log!("task buttons were {} px wide (x {}..{}), shrinking to {} (taskbar area {}..{})", r_min.w(), r_min.left, r_min.right, task_w, r_bar.left, r_bar.right);
                 MoveWindow(self.min, r_min.left - r_bar.left, r_min.top - r_bar.top, task_w, r_min.h(), 1);
             }
-            let mut p = POINT { x: r_min.left + task_w, y: r_bar.top };
-            ScreenToClient(self.taskbar, &mut p);
-            let x = p.x + self.look.offset_x;
-            let r = RECT { left: x, top: p.y, right: x + want, bottom: p.y + r_bar.h() };
+            let x = r_min.left + task_w + self.look.offset_x; // screen coordinates
+            let r = RECT { left: x, top: r_bar.top, right: x + want, bottom: r_bar.bottom };
+            // Stay directly above the taskbar. Explorer re-stacks it without its owned windows, which
+            // would leave us underneath: hidden by a solid taskbar and not getting clicks.
+            if !above(self.meter, self.taskbar) {
+                let prev = GetWindow(self.taskbar, 3 /* GW_HWNDPREV */);
+                let after = if prev == 0 || prev == self.meter { -1 /* HWND_TOPMOST */ } else { prev };
+                SetWindowPos(self.meter, after, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE /* NOSIZE | NOMOVE */);
+                dbg_log!("meter was under the taskbar: raised");
+            }
             if r != self.placed {
+                dbg_log!("meter placed at x {}..{}, y {}..{} (screen)", r.left, r.right, r.top, r.bottom);
                 SetWindowPos(self.meter, 0, r.left, r.top, r.w(), r.h(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 self.placed = r;
                 self.redraw();
@@ -272,13 +294,24 @@ impl App {
     }
 
     fn quit(&mut self) {
-        remove_mouse_hook();
+        dbg_log!("exiting: putting the taskbar back");
         self.styler.shutdown();
         self.restore_taskbar();
         unsafe { if self.meter != 0 && IsWindow(self.meter) != 0 { DestroyWindow(self.meter); } }
         self.meter = 0;
         METER.set(0);
     }
+}
+
+/// Is `w` above `other` in z-order?
+fn above(w: HWND, other: HWND) -> bool {
+    let mut h = w;
+    for _ in 0..10_000 {
+        h = unsafe { GetWindow(h, 3 /* GW_HWNDPREV */) };
+        if h == 0 { return true; }   // reached the top without meeting `other`
+        if h == other { return false; }
+    }
+    true
 }
 
 fn lerp(a: u32, b: u32, t: f32) -> u32 {
@@ -299,63 +332,6 @@ fn rate(bytes_per_sec: f64, bits: bool) -> String {
     if m < 10.0 { format!("{m:.1}M") } else if m < 1000.0 { format!("{m:.0}M") } else { format!("{:.1}G", m / step) }
 }
 
-// ---- mouse: Windows doesn't hit-test layered child windows, so clicks would fall through to the
-// taskbar. While the cursor is over the graphs (or our menu is open) a low-level hook takes
-// right-clicks / double-clicks for us; it is removed as soon as the cursor leaves.
-
-fn over_meter(x: i32, y: i32) -> bool {
-    let h = METER.get();
-    if h == 0 { return false; }
-    unsafe {
-        let mut r = RECT::default();
-        IsWindow(h) != 0 && IsWindowVisible(h) != 0 && GetWindowRect(h, &mut r) != 0 && r.contains(x, y)
-    }
-}
-
-fn update_mouse_hook() {
-    let mut p = POINT::default();
-    let want = (unsafe { GetCursorPos(&mut p) } != 0 && over_meter(p.x, p.y)) || MENU_OPEN.get();
-    if want && MOUSE_HOOK.get() == 0 {
-        MOUSE_HOOK.set(unsafe { SetWindowsHookExW(14 /* WH_MOUSE_LL */, Some(mouse_proc), GetModuleHandleW(null()), 0) });
-    } else if !want {
-        remove_mouse_hook();
-    }
-}
-
-fn remove_mouse_hook() {
-    let h = MOUSE_HOOK.replace(0);
-    if h != 0 { unsafe { UnhookWindowsHookEx(h) }; }
-}
-
-unsafe extern "system" fn mouse_proc(code: i32, w: usize, l: isize) -> isize {
-    if code >= 0 {
-        let info = &*(l as *const MSLLHOOKSTRUCT);
-        let (x, y, msg) = (info.pt.x, info.pt.y, w as u32);
-        let host = HOST.get();
-        let down = msg == 0x201 || msg == 0x204 || msg == 0x207;
-        if MENU_OPEN.get() && down && class_name(WindowFromPoint(info.pt)) != "#32768" {
-            // click outside our open menu: close it (the click still goes where it was aimed)
-            PostMessageW(host, WM_APP_ENDMENU, 0, 0);
-            if !over_meter(x, y) { return CallNextHookEx(0, code, w, l); }
-        }
-        if (0x201..=0x206).contains(&msg) && over_meter(x, y) {
-            if msg == 0x205 {
-                PostMessageW(host, WM_APP_MENU, x as isize as usize, y as isize);
-            } else if msg == 0x202 {
-                let now = info.time;
-                if now.wrapping_sub(LAST_LEFT_UP.get()) <= GetDoubleClickTime() {
-                    LAST_LEFT_UP.set(0);
-                    PostMessageW(host, WM_APP_TASKMGR, 0, 0);
-                } else {
-                    LAST_LEFT_UP.set(now);
-                }
-            }
-            return 1; // swallow so the taskbar doesn't react
-        }
-    }
-    CallNextHookEx(0, code, w, l)
-}
-
 // ---- menu (shown from the hidden host window, outside any APP borrow: TrackPopupMenu is modal)
 
 fn show_menu(x: i32, y: i32) {
@@ -368,12 +344,15 @@ fn show_menu(x: i32, y: i32) {
         AppendMenuW(m, MF_STRING | if auto { MF_CHECKED } else { 0 }, 3, wide("Start with Windows").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, 4, wide("Task Manager").as_ptr());
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
+        AppendMenuW(m, MF_STRING | if log::on() { MF_CHECKED } else { 0 }, 6, wide("Debug log").as_ptr());
+        if log::on() { AppendMenuW(m, MF_STRING, 7, wide("Open debug log").as_ptr()); }
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, 5, wide("Exit").as_ptr());
-        MENU_OPEN.set(true);
-        update_mouse_hook();
+        dbg_log!("menu opened at {x},{y}");
         SetForegroundWindow(host); // lets the menu close on Esc / clicks elsewhere
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, 0, host, null());
-        MENU_OPEN.set(false);
+        dbg_log!("menu closed (choice {cmd})");
         PostMessageW(host, WM_NULL, 0, 0);
         DestroyMenu(m);
         cmd
@@ -383,12 +362,52 @@ fn show_menu(x: i32, y: i32) {
         2 => { with_app(|a| a.load_config()); }
         3 => set_autostart(!auto),
         4 => shell_open("taskmgr.exe", ""),
+        6 => {
+            let on = !log::on();
+            with_app(|a| {
+                set_ini_value(&a.cfg_path, "debug", "log", if on { "true" } else { "false" });
+                a.load_config();
+            });
+        }
+        7 => if let Some(p) = log::path() { shell_open("notepad.exe", &format!("\"{}\"", p.display())) },
         5 => {
             with_app(|a| a.quit());
             unsafe { PostQuitMessage(0) };
         }
         _ => {}
     }
+}
+
+/// Set `key = value` in [section] of the ini, keeping everything else (comments included).
+fn set_ini_value(path: &std::path::Path, section: &str, key: &str, value: &str) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let (mut in_sec, mut done, mut sec_end) = (false, false, None);
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if in_sec && !done { sec_end = Some(out.len()); }
+            in_sec = t.trim_start_matches('[').trim_end_matches(']').trim().eq_ignore_ascii_case(section);
+        } else if in_sec && !done {
+            let k = t.split(['=', ';']).next().unwrap_or("").trim();
+            if t.contains('=') && k.eq_ignore_ascii_case(key) {
+                let comment = line.find(';').map(|i| format!("   {}", &line[i..])).unwrap_or_default();
+                out.push(format!("{key} = {value}{comment}"));
+                done = true;
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    if !done {
+        let new_line = format!("{key} = {value}");
+        match sec_end {
+            Some(i) => out.insert(i, new_line),
+            None if in_sec => out.push(new_line),
+            None => { out.push(String::new()); out.push(format!("[{section}]")); out.push(new_line); }
+        }
+    }
+    let _ = std::fs::write(path, out.join("\r\n") + "\r\n");
 }
 
 fn shell_open(file: &str, params: &str) {
@@ -426,31 +445,52 @@ fn set_autostart(on: bool) {
 unsafe extern "system" fn host_proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_TIMER => {
+            let t0 = Instant::now();
             match w {
                 TIMER_LAYOUT => {
                     with_app(|a| a.on_layout_tick());
-                    update_mouse_hook();
                 }
                 TIMER_SAMPLE => { with_app(|a| a.on_sample()); }
                 TIMER_STYLE => { with_app(|a| a.styler.apply()); } // explorer keeps resetting its look; put ours back
                 _ => {}
             }
+            slow_check(t0, match w { TIMER_LAYOUT => "layout tick", TIMER_SAMPLE => "sample", TIMER_STYLE => "taskbar restyle", _ => "timer" });
             0
         }
         WM_APP_MENU => { show_menu(w as isize as i32, l as i32); 0 }
-        WM_APP_ENDMENU => { if MENU_OPEN.get() { EndMenu(); } 0 }
         WM_APP_TASKMGR => { shell_open("taskmgr.exe", ""); 0 }
         _ => DefWindowProcW(h, msg, w, l),
     }
 }
 
+/// The meter is a top-level layered window, so it gets its own clicks wherever a pixel isn't fully
+/// transparent (the renderer keeps every pixel at least alpha 1).
 unsafe extern "system" fn meter_proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
-    if msg == WM_MOUSEACTIVATE { return 3; } // MA_NOACTIVATE
-    DefWindowProcW(h, msg, w, l)
+    match msg {
+        WM_MOUSEACTIVATE => 3, // MA_NOACTIVATE
+        0x0205 /* WM_RBUTTONUP */ => {
+            let mut p = POINT::default();
+            GetCursorPos(&mut p);
+            dbg_log!("right-click on graphs at {},{}", p.x, p.y);
+            PostMessageW(HOST.get(), WM_APP_MENU, p.x as isize as usize, p.y as isize);
+            0
+        }
+        0x0203 /* WM_LBUTTONDBLCLK */ => { PostMessageW(HOST.get(), WM_APP_TASKMGR, 0, 0); 0 }
+        _ => DefWindowProcW(h, msg, w, l),
+    }
 }
 
-unsafe extern "system" fn win_event(_hook: HANDLE, ev: u32, _h: HWND, _obj: i32, _child: i32, _thread: u32, _time: u32) {
-    with_app(|a| a.styler.on_event(ev));
+unsafe extern "system" fn win_event(_hook: HANDLE, ev: u32, h: HWND, _obj: i32, _child: i32, _thread: u32, _time: u32) {
+    let t0 = Instant::now();
+    if with_app(|a| a.styler.on_event(ev, h)).is_none() { dbg_log!("event {} skipped (busy)", log::event_name(ev)); }
+    slow_check(t0, "window event");
+}
+
+/// Debug: note anything that kept Glassbar's thread busy.
+fn slow_check(t0: Instant, what: &str) {
+    if !log::on() { return; }
+    let ms = t0.elapsed().as_millis();
+    if ms >= 30 { log::write(&format!("SLOW: {what} took {ms} ms")); }
 }
 
 fn main() {
@@ -461,9 +501,9 @@ fn main() {
         let inst = GetModuleHandleW(null());
         let host_cls = wide("GlassbarHost");
         let meter_cls = wide("GlassbarMeter");
-        for (cls, proc_) in [(&host_cls, host_proc as WNDPROC), (&meter_cls, meter_proc as WNDPROC)] {
+        for (cls, proc_, style) in [(&host_cls, host_proc as WNDPROC, 0), (&meter_cls, meter_proc as WNDPROC, 0x8 /* CS_DBLCLKS */)] {
             let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, style: 0, lpfnWndProc: Some(proc_), cbClsExtra: 0, cbWndExtra: 0,
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, style, lpfnWndProc: Some(proc_), cbClsExtra: 0, cbWndExtra: 0,
                 hInstance: inst, hIcon: 0, hCursor: 0, hbrBackground: 0, lpszMenuName: null(), lpszClassName: cls.as_ptr(), hIconSm: 0,
             };
             RegisterClassExW(&wc);

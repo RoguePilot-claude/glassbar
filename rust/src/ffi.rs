@@ -201,3 +201,15 @@ pub fn class_name(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), 64) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub struct SYSTEMTIME { pub year: u16, pub month: u16, pub dow: u16, pub day: u16, pub hour: u16, pub minute: u16, pub second: u16, pub ms: u16 }
+windows_targets::link!("kernel32.dll" "system" fn GetLocalTime(t: *mut SYSTEMTIME));
+windows_targets::link!("user32.dll" "system" fn GetWindowTextW(h: HWND, buf: *mut u16, n: i32) -> i32);
+
+pub fn window_title(h: HWND) -> String {
+    let mut buf = [0u16; 80];
+    let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), 80) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+windows_targets::link!("user32.dll" "system" fn GetWindow(h: HWND, cmd: u32) -> HWND);
