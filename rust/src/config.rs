@@ -72,7 +72,7 @@ pub struct Look {
     pub sample_ms: u32, pub samples: usize,
     pub labels: HashMap<String, String>,
     pub cpu_color: u32, pub per_core: bool, pub core_from: u32, pub core_to: u32, pub core_line_width: f32,
-    pub gpu_colors: Vec<u32>, pub disk_color: u32, pub ram_color: u32,
+    pub gpu_colors: Vec<u32>, pub disk_colors: Vec<u32>, pub ram_color: u32,
     pub net_down: u32, pub net_up: u32, pub net_bits: bool, pub net_log: bool, pub net_min_scale: f64,
     pub net_exclude: Vec<String>,
     pub tb_style: String, pub tb_color: u32, pub tb_normal_shell: bool, pub tb_normal_max: bool, pub tb_refresh_ms: u32,
@@ -127,7 +127,8 @@ impl Look {
             core_to: c.color("cpu.core_color_to", "#B388FF"),
             core_line_width: c.num("cpu.core_line_width", 1.0, 0.5, 10.0) as f32,
             gpu_colors: c.colors("gpu.colors", "#81C784,#FFF176,#4DB6AC,#F48FB1"),
-            disk_color: c.color("disk.color", "#FFB74D"),
+            // `color` (older ini files) stays the first disk's colour
+            disk_colors: c.colors("disk.colors", &format!("{},#4DD0E1,#AED581,#F48FB1,#90A4AE", c.str("disk.color", "#FFB74D"))),
             ram_color: c.color("ram.color", "#E57373"),
             net_down: c.color("net.color", "#BA68C8"),
             net_up: c.color("net.color_up", "#F06292"),
@@ -202,8 +203,8 @@ label  = GPU
 colors = #81C784,#FFF176,#4DB6AC,#F48FB1   ; one per graphics card, discrete (most VRAM) first
 
 [disk]
-label = SSD
-color = #FFB74D
+label  = SSD
+colors = #FFB74D,#4DD0E1,#AED581,#F48FB1,#90A4AE   ; one per drive, in disk-number order (C: is usually first)
 
 [net]
 label        = NET

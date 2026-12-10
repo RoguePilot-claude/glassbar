@@ -102,6 +102,12 @@ impl App {
     fn rebuild_meters(&mut self) {
         let l = &self.look;
         self.sampler = Sampler::new(&l.order, l.per_core, &l.net_exclude);
+        self.build_meters();
+    }
+
+    /// (Re)create the graphs for the hardware the sampler has found, keeping history where possible.
+    fn build_meters(&mut self) {
+        let l = &self.look;
         let mut old: Vec<Meter> = std::mem::take(&mut self.meters);
         for id in &l.order {
             let mut m = Meter::new(id, &l.labels[id], l.samples);
@@ -118,7 +124,9 @@ impl App {
                 "gpu" => {
                     for i in 0..self.sampler.gpu_count() { m.add(l.gpu_colors[i % l.gpu_colors.len()], l.line_width); }
                 }
-                "disk" => { m.add(l.disk_color, l.line_width); }
+                "disk" => {
+                    for i in 0..self.sampler.disks.len() { m.add(l.disk_colors[i % l.disk_colors.len()], l.line_width); }
+                }
                 "ram" => { m.add(l.ram_color, l.line_width); }
                 _ => { // net
                     m.is_rate = true;
@@ -139,6 +147,7 @@ impl App {
 
     fn on_sample(&mut self) {
         self.sampler.sample();
+        if self.sampler.take_layout_changed() { self.build_meters(); } // cores / disks / GPUs changed
         let s = &self.sampler;
         let bits = self.look.net_bits;
         for m in &mut self.meters {
@@ -157,7 +166,17 @@ impl App {
                         m.values.push((pct(v), c));
                     }
                 }
-                "disk" => { m.set(0, s.disk_v); m.values.push((pct(s.disk_v), 0)); }
+                "disk" => {
+                    let multi = s.disk_v.len() > 1;
+                    for (i, &v) in s.disk_v.iter().enumerate() {
+                        m.set(i, v);
+                        if multi {
+                            m.values.push((utf16(&format!("{}{}%", s.disks[i].label, v.round() as i64)), m.series[i].color));
+                        } else {
+                            m.values.push((pct(v), 0));
+                        }
+                    }
+                }
                 "ram" => { m.set(0, s.ram_v); m.values.push((pct(s.ram_v), 0)); }
                 _ => {
                     m.set(0, s.rx_v);

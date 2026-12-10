@@ -6,9 +6,10 @@ A tiny system monitor that lives **inside the Windows 10 taskbar**, just left of
 
 - **CPU**: total usage as a shaded area plus one line per logical core
 - **GPU**: one line and one % per graphics card (discrete first), measured like Task Manager (busiest engine)
-- **SSD**: active time of the busiest physical disk
+- **SSD**: one line and % per drive (SSD or HDD), labelled by drive letter
 - **NET**: download and upload lines with live speeds; linear or log scale, auto-scaled to the last minute
 - **RAM**: optional
+- **Works with any hardware**: cores, drives and graphics cards are discovered at start-up from Windows' own lists and re-checked while running. USB drives get a line when plugged in, and >64-thread CPUs are handled
 - 60 seconds of history per graph, so you can see the spikes that happened while you weren't looking
 - **Transparent taskbar**: `clear`, `tint`, `blur`, `acrylic` or `opaque`; switches back to the normal look while Start / Search / Task View is open or a window is maximised or fullscreen on that screen
 - Everything is styled from a plain `Glassbar.ini` (colours, opacity, sizes, fonts, graph style, history length...) and **reloads live** when you save it
@@ -51,7 +52,7 @@ cargo build --release
 - **Transparency**: per-pixel alpha via a layered child window (needs the Windows 8+ manifest that `build.rs` embeds).
 - **Clicks**: Windows doesn't hit-test layered child windows, so clicks would fall through to the taskbar. While the cursor is over the graphs (or the menu is open), a low-level mouse hook takes right-clicks and double-clicks; it is removed as soon as the cursor leaves.
 - **Taskbar style**: `SetWindowCompositionAttribute` accent policy, re-applied on window events and every `refresh_ms`.
-- **Data**: PDH counters (`Processor Information`, `GPU Engine`, `PhysicalDisk`, `Network Interface`). GPU adapters and their names/VRAM come from DXGI. Querying engines directly with `D3DKMTQueryStatistics` was measured and turned out more expensive than the counters on AMD drivers.
+- **Data**: PDH counters (`Processor Information`, `GPU Engine`, `PhysicalDisk`, `Network Interface`); the cores, disks and adapters on screen follow the counters' instance lists. GPU adapters and their names/VRAM come from DXGI. Querying engines directly with `D3DKMTQueryStatistics` was measured and turned out more expensive than the counters on AMD drivers.
 
 ## Limitations
 
@@ -60,7 +61,7 @@ cargo build --release
 
 ## `csharp/`
 
-The original C# / WinForms version (built with the C# compiler that ships with Windows: `csharp\build.cmd`). It has the same features and config, and uses about 4x the memory.
+The original C# / WinForms version (built with the C# compiler that ships with Windows: `csharp\build.cmd`). It has the v1.0 features (no per-drive lines or hardware re-detection) and uses about 4x the memory.
 
 ## Licence
 

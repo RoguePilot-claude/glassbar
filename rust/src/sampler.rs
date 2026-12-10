@@ -86,7 +86,18 @@ fn num_after(hay: &[u16], tag: &[u16]) -> Option<u32> {
 
 fn clamp_pct(v: f64) -> f64 { if v.is_nan() { 0.0 } else { v.clamp(0.0, 100.0) } }
 
+#[derive(PartialEq)]
 pub struct GpuInfo { key: Vec<u16>, vram: u64 }
+
+/// One physical disk as PDH names it, e.g. "0 C:" or "1 D: E:".
+pub struct Disk {
+    name: Vec<u16>,
+    /// Short label for the graph text: first drive letter ("C:") or "#n" when it has none.
+    pub label: String,
+    number: u32,
+}
+
+const GPU_RECHECK_SAMPLES: u32 = 300; // re-enumerate adapters at most every ~5 minutes
 
 pub struct Sampler {
     q: Pdh,
@@ -94,10 +105,18 @@ pub struct Sampler {
     want_ram: bool,
     net_exclude: Vec<Vec<u16>>,
     gpus: Vec<GpuInfo>,
+    gpu_unknown_seen: bool,
+    gpu_recheck: u32,
     engines: HashMap<(usize, u32, u32), f64>,
     tags: [Vec<u16>; 4], // "_total", "phys_", "eng_", "_total" (disk, exact)
+    // hardware discovered from the counters' own instance lists (re-checked every sample)
+    core_keys: Vec<(u32, u32)>, // (group, index), sorted
+    core_scratch: Vec<(u32, u32)>,
+    pub disks: Vec<Disk>,       // display order (by disk number)
+    disk_pdh_order: Vec<usize>, // PDH instance position -> index in `disks`
+    layout_changed: bool,
     pub cpu_v: f64, pub cores_v: Vec<f64>, pub gpu_v: Vec<f64>,
-    pub disk_v: f64, pub rx_v: f64, pub tx_v: f64, pub ram_v: f64,
+    pub disk_v: Vec<f64>, pub rx_v: f64, pub tx_v: f64, pub ram_v: f64,
 }
 
 impl Sampler {
@@ -105,7 +124,6 @@ impl Sampler {
         let has = |id: &str| ids.iter().any(|s| s == id);
         let q = Pdh::new();
         let (mut cpu, mut cores, mut gpu, mut disk, mut rx, mut tx) = (0, 0, 0, 0, 0, 0);
-        let mut cores_v = Vec::new();
         let mut gpus = Vec::new();
         if has("cpu") {
             cpu = q.add(r"\Processor Information(_Total)\% Processor Utility"); // what Task Manager shows
@@ -113,7 +131,6 @@ impl Sampler {
             if per_core {
                 cores = q.add(r"\Processor Information(*)\% Processor Utility");
                 if cores == 0 { cores = q.add(r"\Processor(*)\% Processor Time"); }
-                if cores != 0 { cores_v = vec![0.0; std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)]; }
             }
         }
         if has("gpu") {
@@ -121,7 +138,6 @@ impl Sampler {
             // querying engines directly with D3DKMTQueryStatistics (slow on AMD drivers).
             gpu = q.add(r"\GPU Engine(*)\Utilization Percentage");
             gpus = list_gpus();
-            if gpus.is_empty() { gpus.push(GpuInfo { key: Vec::new(), vram: 0 }); } // fallback: all adapters combined
         }
         if has("disk") { disk = q.add(r"\PhysicalDisk(*)\% Idle Time"); }
         if has("net") {
@@ -134,73 +150,147 @@ impl Sampler {
             q, cpu, cores, gpu, disk, rx, tx,
             want_ram: has("ram"),
             net_exclude: net_exclude.iter().map(|s| u16_lower(s)).collect(),
-            gpus,
+            gpus, gpu_unknown_seen: false, gpu_recheck: 0,
             engines: HashMap::new(),
             tags: [u16_lower("_total"), u16_lower("phys_"), u16_lower("eng_"), u16_lower("_total")],
-            cpu_v: 0.0, cores_v, gpu_v: vec![0.0; n_gpu], disk_v: 0.0, rx_v: 0.0, tx_v: 0.0, ram_v: 0.0,
+            core_keys: Vec::new(), core_scratch: Vec::new(),
+            disks: Vec::new(), disk_pdh_order: Vec::new(),
+            layout_changed: false,
+            cpu_v: 0.0, cores_v: Vec::new(), gpu_v: vec![0.0; n_gpu], disk_v: Vec::new(), rx_v: 0.0, tx_v: 0.0, ram_v: 0.0,
         }
     }
 
     pub fn gpu_count(&self) -> usize { self.gpus.len() }
 
+    /// True once after the set of cores / disks / graphics cards changed (the graphs need rebuilding).
+    pub fn take_layout_changed(&mut self) -> bool { std::mem::take(&mut self.layout_changed) }
+
     pub fn sample(&mut self) {
         self.q.collect();
         if self.cpu != 0 { self.cpu_v = clamp_pct(self.q.value(self.cpu)); }
-
-        if self.cores != 0 {
-            let n = self.q.array(self.cores);
-            for i in 0..n {
-                let name = self.q.name(i);
-                if find_ci(name, &self.tags[0]).is_some() { continue; }
-                // "group,index" (Processor Information) or "index" (Processor)
-                let (group, idx) = match name.iter().position(|&c| c == b',' as u16) {
-                    Some(k) => (parse_u(&name[..k]), parse_u(&name[k + 1..])),
-                    None => (Some(0), parse_u(name)),
-                };
-                if let (Some(g), Some(ix)) = (group, idx) {
-                    let k = (g * 64 + ix) as usize;
-                    if k < self.cores_v.len() { self.cores_v[k] = clamp_pct(self.q.item(i)); }
-                }
-            }
-        }
-
-        if self.gpu != 0 {
-            // Like Task Manager: sum each engine across processes, then each adapter shows its busiest engine.
-            self.engines.clear();
-            let n = self.q.array(self.gpu);
-            for i in 0..n {
-                let v = self.q.item(i);
-                if !(v > 0.0) { continue; }
-                let name = self.q.name(i);
-                let Some(a) = self.gpus.iter().position(|g| find_ci(name, &g.key).is_some()) else { continue };
-                let phys = num_after(name, &self.tags[1]).unwrap_or(0);
-                let eng = num_after(name, &self.tags[2]).unwrap_or(0);
-                *self.engines.entry((a, phys, eng)).or_insert(0.0) += v;
-            }
-            for v in self.gpu_v.iter_mut() { *v = 0.0; }
-            for (&(a, _, _), &v) in &self.engines { if v > self.gpu_v[a] { self.gpu_v[a] = v; } }
-            for v in self.gpu_v.iter_mut() { *v = clamp_pct(*v); }
-        }
-
-        if self.disk != 0 {
-            // Busiest physical disk's active time.
-            let mut min_idle: f64 = 100.0;
-            let n = self.q.array(self.disk);
-            for i in 0..n {
-                let name = self.q.name(i);
-                if name.len() == self.tags[3].len() && find_ci(name, &self.tags[3]) == Some(0) { continue; }
-                let v = self.q.item(i);
-                if !v.is_nan() { min_idle = min_idle.min(v); }
-            }
-            self.disk_v = clamp_pct(100.0 - min_idle);
-        }
-
+        if self.cores != 0 { self.sample_cores(); }
+        if self.gpu != 0 { self.sample_gpus(); }
+        if self.disk != 0 { self.sample_disks(); }
         if self.rx != 0 { self.rx_v = self.sum_net(self.rx); }
         if self.tx != 0 { self.tx_v = self.sum_net(self.tx); }
-
         if self.want_ram {
             let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
             if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { self.ram_v = m.dwMemoryLoad as f64; }
+        }
+    }
+
+    /// One value per logical processor, in (group, index) order, whatever the machine has.
+    fn sample_cores(&mut self) {
+        let n = self.q.array(self.cores);
+        if n == 0 { return; } // first sample after start-up has no rates yet
+        self.core_scratch.clear();
+        for i in 0..n {
+            let name = self.q.name(i);
+            if find_ci(name, &self.tags[0]).is_some() { continue; }
+            // "group,index" (Processor Information) or "index" (Processor)
+            let key = match name.iter().position(|&c| c == b',' as u16) {
+                Some(k) => parse_u(&name[..k]).zip(parse_u(&name[k + 1..])),
+                None => parse_u(name).map(|ix| (0, ix)),
+            };
+            if let Some(k) = key { self.core_scratch.push(k); }
+        }
+        self.core_scratch.sort_unstable();
+        if self.core_scratch != self.core_keys {
+            self.core_keys.clone_from(&self.core_scratch);
+            self.cores_v = vec![0.0; self.core_keys.len()];
+            self.layout_changed = true;
+        }
+        for i in 0..n {
+            let name = self.q.name(i);
+            let key = match name.iter().position(|&c| c == b',' as u16) {
+                Some(k) => parse_u(&name[..k]).zip(parse_u(&name[k + 1..])),
+                None => parse_u(name).map(|ix| (0, ix)),
+            };
+            if let Some(k) = key {
+                if let Ok(pos) = self.core_keys.binary_search(&k) { self.cores_v[pos] = clamp_pct(self.q.item(i)); }
+            }
+        }
+    }
+
+    fn sample_gpus(&mut self) {
+        // Like Task Manager: sum each engine across processes, then each adapter shows its busiest engine.
+        self.engines.clear();
+        let n = self.q.array(self.gpu);
+        for i in 0..n {
+            let v = self.q.item(i);
+            if !(v > 0.0) { continue; }
+            let name = self.q.name(i);
+            let Some(a) = self.gpus.iter().position(|g| find_ci(name, &g.key).is_some()) else {
+                self.gpu_unknown_seen = true; // busy engine on an adapter we don't know: card added?
+                continue;
+            };
+            let phys = num_after(name, &self.tags[1]).unwrap_or(0);
+            let eng = num_after(name, &self.tags[2]).unwrap_or(0);
+            *self.engines.entry((a, phys, eng)).or_insert(0.0) += v;
+        }
+        for v in self.gpu_v.iter_mut() { *v = 0.0; }
+        for (&(a, _, _), &v) in &self.engines { if v > self.gpu_v[a] { self.gpu_v[a] = v; } }
+        for v in self.gpu_v.iter_mut() { *v = clamp_pct(*v); }
+
+        // Graphics cards can come and go (eGPU, driver reinstall): re-enumerate now and then if needed.
+        self.gpu_recheck += 1;
+        let fallback = self.gpus.iter().any(|g| g.key.is_empty());
+        if (self.gpu_unknown_seen || fallback) && self.gpu_recheck >= GPU_RECHECK_SAMPLES {
+            self.gpu_recheck = 0;
+            self.gpu_unknown_seen = false;
+            let fresh = list_gpus();
+            if fresh != self.gpus {
+                self.gpu_v = vec![0.0; fresh.len()];
+                self.gpus = fresh;
+                self.layout_changed = true;
+            }
+        }
+    }
+
+    /// Active time per physical disk. Disks appearing / disappearing (USB) change the layout.
+    fn sample_disks(&mut self) {
+        let n = self.q.array(self.disk);
+        if n == 0 { return; }
+        // same disks in the same PDH order as last time?
+        let mut same = true;
+        let mut k = 0;
+        for i in 0..n {
+            let name = self.q.name(i);
+            if name.len() == self.tags[3].len() && find_ci(name, &self.tags[3]) == Some(0) { continue; }
+            match self.disk_pdh_order.get(k) {
+                Some(&d) if self.disks[d].name == name => {}
+                _ => { same = false; break; }
+            }
+            k += 1;
+        }
+        if !same || k != self.disk_pdh_order.len() {
+            let mut found: Vec<Disk> = Vec::new();
+            for i in 0..n {
+                let name = self.q.name(i);
+                if name.len() == self.tags[3].len() && find_ci(name, &self.tags[3]) == Some(0) { continue; }
+                let text = String::from_utf16_lossy(name);
+                let number = text.split_whitespace().next().and_then(|t| t.parse().ok()).unwrap_or(u32::MAX);
+                let label = text.split_whitespace().nth(1).map(|t| t.to_string()).unwrap_or_else(|| format!("#{number}"));
+                found.push(Disk { name: name.to_vec(), label, number });
+            }
+            let mut order: Vec<usize> = (0..found.len()).collect();
+            order.sort_by_key(|&i| found[i].number);
+            self.disk_pdh_order = vec![0; found.len()];
+            for (display, &pdh) in order.iter().enumerate() { self.disk_pdh_order[pdh] = display; }
+            let mut slots: Vec<Option<Disk>> = found.into_iter().map(Some).collect();
+            self.disks = order.iter().map(|&i| slots[i].take().unwrap()).collect();
+            self.disk_v = vec![0.0; self.disks.len()];
+            self.layout_changed = true;
+        }
+        let mut k = 0;
+        for i in 0..n {
+            let name = self.q.name(i);
+            if name.len() == self.tags[3].len() && find_ci(name, &self.tags[3]) == Some(0) { continue; }
+            if let Some(&d) = self.disk_pdh_order.get(k) {
+                let v = self.q.item(i);
+                self.disk_v[d] = if v.is_nan() { 0.0 } else { clamp_pct(100.0 - v) };
+            }
+            k += 1;
         }
     }
 
@@ -271,5 +361,6 @@ fn list_gpus() -> Vec<GpuInfo> {
         rel(factory);
     }
     list.sort_by(|a, b| b.vram.cmp(&a.vram));
+    if list.is_empty() { list.push(GpuInfo { key: Vec::new(), vram: 0 }); } // fallback: all adapters combined
     list
 }
