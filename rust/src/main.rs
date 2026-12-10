@@ -8,20 +8,24 @@ mod log;
 mod render;
 mod sampler;
 mod styler;
+mod thermal;
 
 use config::{Ini, Look, DEFAULT_INI};
 use ffi::*;
-use render::{Meter, Renderer};
+use render::{layout, BatteryView, Meter, Renderer};
 use sampler::Sampler;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::time::{Instant, SystemTime};
 use styler::Styler;
+use thermal::Thermal;
+use config::Battery;
 
 const TIMER_LAYOUT: usize = 1;
 const TIMER_SAMPLE: usize = 2;
 const TIMER_STYLE: usize = 3;
+const TIMER_TEMPS: usize = 4;
 const WM_APP_MENU: u32 = WM_APP + 1;
 const WM_APP_TASKMGR: u32 = WM_APP + 3;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -31,6 +35,7 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static HOST: Cell<HWND> = const { Cell::new(0) };
     static METER: Cell<HWND> = const { Cell::new(0) };
+    static TRACKING: Cell<bool> = const { Cell::new(false) }; // asked for WM_MOUSELEAVE
 }
 
 /// Run `f` on the app unless it is already borrowed (re-entrant callback) - then just skip.
@@ -52,7 +57,21 @@ struct App {
     meter: HWND,
     placed: RECT,
     ticks: u32,
+    // hover tooltip
+    tip: HWND,
+    tip_r: Renderer,
+    hover: Option<Slot>,
+    // temperatures and battery
+    thermal: Option<Thermal>,
+    temps_first: bool,
+    gpu_busy: Vec<bool>,
+    power: Option<SYSTEM_POWER_STATUS>,
+    battery: Option<BatteryView>,
 }
+
+/// Which part of the meter the mouse is over.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot { Meter(usize), Battery }
 
 impl App {
     fn new() -> App {
@@ -66,6 +85,8 @@ impl App {
             cfg_path, cfg_time: None, look, meters: Vec::new(), sampler,
             renderer: Renderer::new(), styler: Styler::new(),
             taskbar: 0, bar: 0, min: 0, meter: 0, placed: RECT::default(), ticks: 0,
+            tip: 0, tip_r: Renderer::new(), hover: None,
+            thermal: None, temps_first: true, gpu_busy: Vec::new(), power: None, battery: None,
         };
         app.load_config();
         app
@@ -92,6 +113,20 @@ impl App {
         self.look = Look::from(&Ini::parse(&text));
         self.rebuild_meters();
         self.renderer.set_font(&self.look.font, self.look.font_size, self.look.bold);
+        self.tip_r.set_font(&self.look.font, self.look.font_size + 1.5, false);
+        if self.look.temps_on {
+            if self.thermal.is_none() {
+                self.thermal = Some(Thermal::new());
+                self.temps_first = true;
+                unsafe { SetTimer(HOST.get(), TIMER_TEMPS, 5000, null_mut()) }; // first read soon after start
+            } else {
+                unsafe { SetTimer(HOST.get(), TIMER_TEMPS, self.look.temps_poll_s * 1000, null_mut()) };
+            }
+        } else {
+            self.thermal = None;
+            unsafe { KillTimer(HOST.get(), TIMER_TEMPS) };
+        }
+        if !self.look.tooltip { self.hide_tip(); }
         let host = HOST.get();
         unsafe {
             SetTimer(host, TIMER_SAMPLE, self.look.sample_ms, null_mut());
@@ -154,6 +189,7 @@ impl App {
         if self.sampler.take_layout_changed() { // cores / disks / GPUs changed
             dbg_log!("hardware changed: {} cores, {} GPU(s), {} drive(s)", self.sampler.cores_v.len(), self.sampler.gpu_count(), self.sampler.disks.len());
             self.build_meters();
+            self.hide_tip();
         }
         let s = &self.sampler;
         let bits = self.look.net_bits;
@@ -195,13 +231,207 @@ impl App {
             }
             m.advance();
         }
+        if let Some(t) = self.thermal.as_mut() { t.collect(self.sampler.gpus()); }
+        let s = &self.sampler;
+        self.gpu_busy.resize(s.gpu_v.len(), false);
+        for (b, &v) in self.gpu_busy.iter_mut().zip(&s.gpu_v) { if v >= 1.0 { *b = true; } }
+        self.read_battery();
+        self.set_warnings();
         self.redraw();
+        if self.hover.is_some() { self.show_tip(); }
     }
 
     fn redraw(&mut self) {
         if self.meter != 0 && self.placed.w() > 0 {
-            self.renderer.render(self.meter, self.placed.w(), self.placed.h(), &self.look, &self.meters);
+            self.renderer.render(self.meter, self.placed.w(), self.placed.h(), &self.look, &self.meters, self.battery);
         }
+    }
+
+    // ---- temperatures
+
+    fn poll_temps(&mut self) {
+        let Some(t) = self.thermal.as_mut() else { return };
+        self.gpu_busy.resize(self.sampler.gpu_count(), false);
+        t.poll(self.sampler.gpus(), &self.gpu_busy);
+        for b in self.gpu_busy.iter_mut() { *b = false; }
+        if self.temps_first {
+            self.temps_first = false;
+            unsafe { SetTimer(HOST.get(), TIMER_TEMPS, self.look.temps_poll_s * 1000, null_mut()) };
+        }
+        self.set_warnings();
+        self.redraw();
+    }
+
+    /// CPU / GPU graphs show their temperature in the warning colour only when something is wrong.
+    fn set_warnings(&mut self) {
+        let l = &self.look;
+        let (mut cpu, mut gpu) = (None, None);
+        if let Some(t) = self.thermal.as_ref().filter(|_| l.temps_on) {
+            if let Some(c) = t.cpu_c.filter(|&c| c >= l.cpu_warn) {
+                cpu = Some(format!("{} {}\u{b0}", l.labels["cpu"], c.round()));
+            } else if l.warn_throttle && t.cpu_passive.is_some_and(|p| p < 100.0) {
+                cpu = Some(format!("{} hot", l.labels["cpu"]));
+            }
+            let hot = t.gpus.iter().filter_map(|g| g.temp.filter(|&c| c as f64 >= l.gpu_warn || g.slowdown.is_some_and(|s| c >= s))).max();
+            if let Some(c) = hot {
+                gpu = Some(format!("{} {}\u{b0}", l.labels["gpu"], c));
+            } else if l.warn_throttle && t.gpus.iter().any(|g| g.throttling) {
+                gpu = Some(format!("{} hot", l.labels["gpu"]));
+            }
+        }
+        for m in &mut self.meters {
+            m.warn = match m.id.as_str() { "cpu" => cpu.as_deref().map(utf16), "gpu" => gpu.as_deref().map(utf16), _ => None };
+        }
+    }
+
+    // ---- battery
+
+    fn read_battery(&mut self) {
+        self.power = None;
+        let mut st = SYSTEM_POWER_STATUS::default();
+        let has = unsafe { GetSystemPowerStatus(&mut st) } != 0 && st.flags != 128 && st.flags != 255 && st.percent <= 100;
+        if has { self.power = Some(st); }
+        let show = has && self.look.battery != Battery::Off;
+        self.battery = show.then(|| BatteryView { percent: st.percent as f64, charging: st.flags & 8 != 0 || st.ac == 1 && st.percent < 100 });
+    }
+
+    // ---- hover tooltip
+
+    fn slot_at(&self, screen_x: i32) -> Option<(Slot, render_rect::R)> {
+        let (rects, bat) = layout(self.placed.w(), self.placed.h(), &self.look, self.meters.len(), self.battery.is_some());
+        let x = (screen_x - self.placed.left) as f32;
+        let half_gap = self.look.gap as f32 / 2.0 + 0.5;
+        if let Some(b) = bat { if x >= b.x - half_gap { return Some((Slot::Battery, render_rect::R(b.x, b.w))); } }
+        rects.iter().enumerate().find(|(_, r)| x >= r.x - half_gap && x < r.x + r.w + half_gap).map(|(i, r)| (Slot::Meter(i), render_rect::R(r.x, r.w)))
+    }
+
+    fn on_hover(&mut self) {
+        if !self.look.tooltip || self.meter == 0 { return; }
+        let mut p = POINT::default();
+        unsafe { GetCursorPos(&mut p) };
+        let slot = self.slot_at(p.x).map(|s| s.0);
+        if slot != self.hover { self.hover = slot; self.show_tip(); }
+    }
+
+    fn show_tip(&mut self) {
+        let Some(slot) = self.hover else { return self.hide_tip() };
+        let lines = self.tip_lines(slot);
+        if lines.is_empty() { return self.hide_tip(); }
+        unsafe {
+            if self.tip == 0 || IsWindow(self.tip) == 0 {
+                self.tip = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+                    wide("GlassbarMeter").as_ptr(), wide("Glassbar").as_ptr(), WS_POPUP, 0, 0, 1, 1, self.meter, 0, GetModuleHandleW(null()), null_mut());
+                if self.tip == 0 { return; }
+            }
+            let Some((_, r)) = self.slot_at_slot(slot) else { return self.hide_tip() };
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, monitor: RECT::default(), work: RECT::default(), flags: 0 };
+            GetMonitorInfoW(MonitorFromWindow(self.meter, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let above = self.placed.top > (mi.monitor.top + mi.monitor.bottom) / 2; // taskbar at the bottom
+            let anchor = self.placed.left + (r.0 + r.1 / 2.0) as i32;
+            self.tip_r.render_tip(self.tip, &lines, anchor, if above { self.placed.top } else { self.placed.bottom }, above, mi.monitor, &self.look);
+            if IsWindowVisible(self.tip) == 0 { ShowWindow(self.tip, 4 /* SW_SHOWNOACTIVATE */); }
+        }
+    }
+
+    fn slot_at_slot(&self, slot: Slot) -> Option<(Slot, render_rect::R)> {
+        let (rects, bat) = layout(self.placed.w(), self.placed.h(), &self.look, self.meters.len(), self.battery.is_some());
+        match slot {
+            Slot::Battery => bat.map(|b| (slot, render_rect::R(b.x, b.w))),
+            Slot::Meter(i) => rects.get(i).map(|r| (slot, render_rect::R(r.x, r.w))),
+        }
+    }
+
+    fn hide_tip(&mut self) {
+        self.hover = None;
+        if self.tip != 0 && unsafe { IsWindow(self.tip) } != 0 { unsafe { ShowWindow(self.tip, 0) }; }
+    }
+
+    fn ago(&self, samples: usize) -> String {
+        let secs = samples as u64 * self.look.sample_ms as u64 / 1000;
+        match secs { 0 => "now".into(), 1..=59 => format!("{secs} s ago"), _ => format!("{} min {} s ago", secs / 60, secs % 60) }
+    }
+
+    /// "   peak 87%  12 s ago", or nothing if there was no activity in the history.
+    fn peak_pct(&self, m: &Meter, si: usize) -> String {
+        let (p, age) = m.peak(si);
+        if p.round() < 1.0 { String::new() } else { format!("   peak {}%  {}", p.round(), self.ago(age)) }
+    }
+
+    fn tip_lines(&self, slot: Slot) -> Vec<(String, u32)> {
+        let mut out: Vec<(String, u32)> = Vec::new();
+        let s = &self.sampler;
+        let bits = self.look.net_bits;
+        let unit = if bits { "b/s" } else { "B/s" };
+        let temps = self.thermal.as_ref().filter(|_| self.look.temps_on);
+        let read_ago = |t: &Thermal| t.read_at.map(|i| format!("read {} s ago", i.elapsed().as_secs())).unwrap_or_else(|| "not read yet".into());
+        let warn = self.look.warn_color;
+        match slot {
+            Slot::Battery => {
+                if let Some(p) = self.power {
+                    out.push((format!("Battery {}%", p.percent), 0));
+                    let state = if p.flags & 8 != 0 { "Charging" } else if p.ac == 1 { "Plugged in" } else { "On battery" };
+                    out.push((state.into(), 0));
+                    if p.ac != 1 && p.life_secs != u32::MAX { out.push((format!("{} h {} min left", p.life_secs / 3600, p.life_secs / 60 % 60), 0)); }
+                    if p.saver == 1 { out.push(("Battery saver on".into(), 0)); }
+                }
+            }
+            Slot::Meter(i) => {
+                let Some(m) = self.meters.get(i) else { return out };
+                match m.id.as_str() {
+                    "cpu" => {
+                        out.push((format!("CPU {}%{}", m.now(0).round(), self.peak_pct(m, 0)), 0));
+                        if !s.cores_v.is_empty() {
+                            let mut idx: Vec<usize> = (0..s.cores_v.len()).collect();
+                            idx.sort_by(|&a, &b| s.cores_v[b].total_cmp(&s.cores_v[a]));
+                            let top: Vec<String> = idx.iter().take(3).map(|&k| format!("#{k} {}%", s.cores_v[k].round())).collect();
+                            out.push((format!("Busiest of {} threads: {}", s.cores_v.len(), top.join(", ")), 0));
+                        }
+                        if let Some(t) = temps {
+                            if let Some(c) = t.cpu_c { out.push((format!("Temperature {}\u{b0}C ({})", c.round(), read_ago(t)), if c >= self.look.cpu_warn { warn } else { 0 })); }
+                            if let Some(pl) = t.cpu_passive.filter(|&p| p < 100.0) { out.push((format!("Slowed down for heat: limited to {}%", pl.round()), warn)); }
+                        }
+                    }
+                    "gpu" => {
+                        for (k, g) in s.gpus().iter().enumerate() {
+                            let c = m.series.get(k).map_or(0, |x| x.color);
+                            out.push((format!("{}: {}%{}", g.name, m.now(k).round(), self.peak_pct(m, k)), c));
+                            if let Some(t) = temps.and_then(|t| t.gpus.iter().find(|x| x.adapter == k)) {
+                                let line = match (t.temp, t.asleep) {
+                                    (Some(c), _) => format!("    {}\u{b0}C{}{}", c, t.slowdown.map(|s| format!(" (slows down at {s}\u{b0}C)")).unwrap_or_default(), if t.throttling { ", slowed down for heat" } else { "" }),
+                                    (None, true) => "    idle: temperature not read (would wake it)".into(),
+                                    _ => "    temperature not available".into(),
+                                };
+                                let hot = t.throttling || t.temp.is_some_and(|c| c as f64 >= self.look.gpu_warn || t.slowdown.is_some_and(|s| c >= s));
+                                out.push((line, if hot { warn } else { 0 }));
+                            }
+                        }
+                    }
+                    "disk" => {
+                        for (k, d) in s.disks.iter().enumerate() {
+                            let c = m.series.get(k).map_or(0, |x| x.color);
+                            let name = if d.label.starts_with('#') { format!("Disk {}", d.number) } else { format!("{} (disk {})", d.label, d.number) };
+                            out.push((format!("{name}: {}% busy{}", m.now(k).round(), self.peak_pct(m, k)), c));
+                        }
+                    }
+                    "ram" => {
+                        out.push((format!("RAM {}%: {:.1} of {:.1} GB", m.now(0).round(), s.ram_used_gb, s.ram_total_gb), 0));
+                        let pk = self.peak_pct(m, 0);
+                        if !pk.is_empty() { out.push((format!("Highest{}", pk.trim_start().trim_start_matches("peak")), 0)); }
+                    }
+                    _ => {
+                        for (k, name) in [(0, "Download"), (1, "Upload")] {
+                            let (p, age) = m.peak(k);
+                            let c = m.series.get(k).map_or(0, |x| x.color);
+                            out.push((format!("{name} {}{unit}   peak {}{unit}  {}", rate(m.now(k), bits), rate(p, bits), self.ago(age)), c));
+                        }
+                    }
+                }
+                let hist = self.look.samples as u64 * self.look.sample_ms as u64 / 1000;
+                out.push((format!("Graph shows the last {}", if hist >= 120 { format!("{} min", hist / 60) } else { format!("{hist} s") }), 0x80FF_FFFF));
+            }
+        }
+        out
     }
 
     fn on_layout_tick(&mut self) {
@@ -295,6 +525,7 @@ impl App {
 
     fn quit(&mut self) {
         dbg_log!("exiting: putting the taskbar back");
+        self.hide_tip();
         self.styler.shutdown();
         self.restore_taskbar();
         unsafe { if self.meter != 0 && IsWindow(self.meter) != 0 { DestroyWindow(self.meter); } }
@@ -321,6 +552,8 @@ fn lerp(a: u32, b: u32, t: f32) -> u32 {
     };
     ch(24) | ch(16) | ch(8) | ch(0)
 }
+
+mod render_rect { pub struct R(pub f32, pub f32); } // x, width within the meter
 
 fn utf16(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
 fn pct(v: f64) -> Vec<u16> { utf16(&format!("{}%", v.round() as i64)) }
@@ -452,9 +685,10 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, w: usize, l: isize) -> is
                 }
                 TIMER_SAMPLE => { with_app(|a| a.on_sample()); }
                 TIMER_STYLE => { with_app(|a| a.styler.apply()); } // explorer keeps resetting its look; put ours back
+                TIMER_TEMPS => { with_app(|a| a.poll_temps()); }
                 _ => {}
             }
-            slow_check(t0, match w { TIMER_LAYOUT => "layout tick", TIMER_SAMPLE => "sample", TIMER_STYLE => "taskbar restyle", _ => "timer" });
+            slow_check(t0, match w { TIMER_LAYOUT => "layout tick", TIMER_SAMPLE => "sample", TIMER_STYLE => "taskbar restyle", TIMER_TEMPS => "temperature read", _ => "timer" });
             0
         }
         WM_APP_MENU => { show_menu(w as isize as i32, l as i32); 0 }
@@ -468,7 +702,17 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, w: usize, l: isize) -> is
 unsafe extern "system" fn meter_proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_MOUSEACTIVATE => 3, // MA_NOACTIVATE
+        0x0200 /* WM_MOUSEMOVE */ => {
+            if !TRACKING.get() {
+                let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, flags: 2 /* TME_LEAVE */, hwnd: h, hover: 0 };
+                if TrackMouseEvent(&mut t) != 0 { TRACKING.set(true); }
+            }
+            with_app(|a| a.on_hover());
+            0
+        }
+        0x02A3 /* WM_MOUSELEAVE */ => { TRACKING.set(false); with_app(|a| a.hide_tip()); 0 }
         0x0205 /* WM_RBUTTONUP */ => {
+            with_app(|a| a.hide_tip());
             let mut p = POINT::default();
             GetCursorPos(&mut p);
             dbg_log!("right-click on graphs at {},{}", p.x, p.y);
@@ -494,6 +738,8 @@ fn slow_check(t0: Instant, what: &str) {
 }
 
 fn main() {
+    // short-lived helper that reads NVIDIA temperatures (see thermal.rs); before the single-instance check
+    if std::env::args().nth(1).as_deref() == Some("--gpu-temps") { std::process::exit(thermal::helper_main()); }
     unsafe {
         CreateMutexW(null_mut(), 1, wide("Local\\Glassbar_single_instance").as_ptr());
         if GetLastError() == 183 /* ERROR_ALREADY_EXISTS */ { return; }

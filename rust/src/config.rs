@@ -61,6 +61,8 @@ pub fn parse_color(s: &str) -> Option<u32> {
 pub enum Style { Filled, Line, Bars }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TextPos { Top, Center, Bottom }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Battery { Auto, On, Off }
 
 pub struct Look {
     pub width: i32, pub pad_x: i32, pub pad_y: i32, pub gap: i32, pub offset_x: i32,
@@ -77,6 +79,9 @@ pub struct Look {
     pub net_exclude: Vec<String>,
     pub tb_style: String, pub tb_color: u32, pub tb_normal_shell: bool, pub tb_normal_max: bool, pub tb_refresh_ms: u32,
     pub debug_log: bool,
+    pub tooltip: bool, pub peak_markers: bool,
+    pub temps_on: bool, pub temps_poll_s: u32, pub cpu_warn: f64, pub gpu_warn: f64, pub warn_throttle: bool, pub warn_color: u32,
+    pub battery: Battery, pub battery_low: f64, pub battery_charging: u32, pub battery_low_color: u32,
 }
 
 impl Look {
@@ -91,7 +96,7 @@ impl Look {
         let sample_ms = c.int("timing.sample_ms", 1000, 250, 10000) as u32;
         let hist = c.int("timing.history_seconds", 60, 5, 3600) as u32;
         let mut labels = HashMap::new();
-        for (id, d) in [("cpu", "CPU"), ("gpu", "GPU"), ("disk", "SSD"), ("net", "NET"), ("ram", "RAM")] {
+        for (id, d) in [("cpu", "CPU"), ("gpu", "GPU"), ("disk", "icon"), ("net", "NET"), ("ram", "RAM")] {
             labels.insert(id.to_string(), c.str(&format!("{id}.label"), d));
         }
         Look {
@@ -143,6 +148,19 @@ impl Look {
             tb_normal_max: c.bool("taskbar.normal_when_maximized", true),
             tb_refresh_ms: c.int("taskbar.refresh_ms", 100, 20, 5000) as u32,
             debug_log: c.bool("debug.log", false),
+            tooltip: c.bool("look.tooltip", true),
+            peak_markers: c.bool("look.peak_markers", true),
+            temps_on: c.bool("temps.warnings", true),
+            temps_poll_s: c.int("temps.poll_seconds", 60, 5, 3600) as u32,
+            cpu_warn: c.num("temps.cpu_warn", 90.0, 40.0, 120.0),
+            gpu_warn: c.num("temps.gpu_warn", 85.0, 40.0, 120.0),
+            warn_throttle: c.bool("temps.throttling", true),
+            warn_color: c.color("temps.color", "#FFA726"),
+            battery: match c.str("battery.show", "auto").to_ascii_lowercase().as_str() {
+                "true" | "on" | "yes" | "1" => Battery::On, "false" | "off" | "no" | "0" => Battery::Off, _ => Battery::Auto },
+            battery_low: c.num("battery.low", 20.0, 0.0, 100.0),
+            battery_charging: c.color("battery.charging_color", "#81C784"),
+            battery_low_color: c.color("battery.low_color", "#E57373"),
         }
     }
 }
@@ -173,6 +191,8 @@ graph_background = #121212
 border           = #3A3A3A
 grid             = #2A2A2A
 grid_lines       = 3         ; horizontal guide lines per graph, 0 = none
+peak_markers     = true      ; dot at the highest point of each graph's history
+tooltip          = true      ; hover a graph for details: per-card / per-drive values, peaks and when they happened
 style            = filled    ; filled | line | bars
 fill_alpha       = 90        ; opacity of the fill under the line, 0-255
 line_width       = 1.5
@@ -185,12 +205,12 @@ bold           = true
 color          = #FFFFFF
 shadow         = #E0000000   ; none to turn off (helps readability over a see-through taskbar)
 position       = top         ; top | center | bottom
-show_labels    = true        ; CPU/GPU/SSD/NET names (hidden automatically if there is no room)
+show_labels    = true        ; CPU/GPU/NET names and the drive symbol (hidden automatically if there is no room)
 colored_values = true        ; multi-line graphs show each number in its line's colour
 
 [timing]
 sample_ms       = 1000       ; how often to measure
-history_seconds = 60         ; how much history each graph shows
+history_seconds = 60         ; how much history each graph shows (up to 3600; long histories keep their spikes)
 
 [cpu]
 label              = CPU
@@ -205,7 +225,7 @@ label  = GPU
 colors = #81C784,#FFF176,#4DB6AC,#F48FB1   ; one per graphics card, discrete (most VRAM) first
 
 [disk]
-label  = SSD
+label  = icon   ; icon = small drive symbol (saves room), or any text such as DISK
 colors = #FFB74D,#4DD0E1,#AED581,#F48FB1,#90A4AE   ; one per drive, in disk-number order (C: is usually first)
 
 [net]
@@ -221,6 +241,20 @@ exclude      = hamachi,vethernet,virtualbox,vmware   ; adapters to ignore (avoid
 [ram]
 label = RAM
 color = #E57373
+
+[temps]
+warnings     = true      ; show a warning on the CPU / GPU graph when something runs hot (nothing shown otherwise)
+poll_seconds = 60        ; how often to read temperatures (they change slowly; reading is cheap but rarely is cheaper)
+cpu_warn     = 90        ; degrees C (laptop thermal zone)
+gpu_warn     = 85        ; degrees C (NVIDIA cards; also warns at the card's own slow-down temperature)
+throttling   = true      ; also warn when Windows or the driver is slowing things down because of heat
+color        = #FFA726   ; warning colour
+
+[battery]
+show           = auto    ; auto = only when the PC has a battery | true | false
+low            = 20      ; % at which it turns the low colour
+charging_color = #81C784
+low_color      = #E57373
 
 [debug]
 log = false   ; true = write what Glassbar is doing to Glassbar.log (also in the right-click menu)

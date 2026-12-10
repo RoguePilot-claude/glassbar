@@ -213,3 +213,15 @@ pub fn window_title(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 windows_targets::link!("user32.dll" "system" fn GetWindow(h: HWND, cmd: u32) -> HWND);
+
+// ---- 1.2: tooltip, peaks, battery, temperatures
+pub const WS_EX_TOPMOST: u32 = 0x8;
+pub const WS_EX_TRANSPARENT: u32 = 0x20;
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub struct SYSTEM_POWER_STATUS { pub ac: u8, pub flags: u8, pub percent: u8, pub saver: u8, pub life_secs: u32, pub full_secs: u32 }
+#[repr(C)] pub struct TRACKMOUSEEVENT { pub cbSize: u32, pub flags: u32, pub hwnd: HWND, pub hover: u32 }
+windows_targets::link!("kernel32.dll" "system" fn GetSystemPowerStatus(s: *mut SYSTEM_POWER_STATUS) -> BOOL);
+windows_targets::link!("user32.dll" "system" fn TrackMouseEvent(t: *mut TRACKMOUSEEVENT) -> BOOL);
+windows_targets::link!("user32.dll" "system" fn KillTimer(h: HWND, id: usize) -> BOOL);
+windows_targets::link!("gdiplus.dll" "system" fn GdipFillEllipse(g: Ptr, b: Ptr, x: f32, y: f32, w: f32, h: f32) -> i32);
+windows_targets::link!("kernel32.dll" "system" fn LoadLibraryExW(name: *const u16, file: HANDLE, flags: u32) -> HANDLE);

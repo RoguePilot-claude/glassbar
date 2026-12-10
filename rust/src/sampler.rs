@@ -8,27 +8,27 @@ const FMT: u32 = 0x200 | 0x8000; // PDH_FMT_DOUBLE | PDH_FMT_NOCAP100
 const PDH_MORE_DATA: u32 = 0x8000_07D2;
 const ITEM: usize = 24; // sizeof(PDH_FMT_COUNTERVALUE_ITEM_W) on x64
 
-struct Pdh { q: isize, buf: Vec<u64>, bytes: u32 }
+pub(crate) struct Pdh { q: isize, buf: Vec<u64>, bytes: u32 }
 
 impl Pdh {
-    fn new() -> Pdh {
+    pub(crate) fn new() -> Pdh {
         let mut q = 0;
         unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut q) };
         Pdh { q, buf: Vec::new(), bytes: 0 }
     }
-    fn add(&self, path: &str) -> isize {
+    pub(crate) fn add(&self, path: &str) -> isize {
         let mut c = 0;
         if self.q != 0 && unsafe { PdhAddEnglishCounterW(self.q, wide(path).as_ptr(), 0, &mut c) } == 0 { c } else { 0 }
     }
-    fn collect(&self) { if self.q != 0 { unsafe { PdhCollectQueryData(self.q) }; } }
-    fn value(&self, c: isize) -> f64 {
+    pub(crate) fn collect(&self) { if self.q != 0 { unsafe { PdhCollectQueryData(self.q) }; } }
+    pub(crate) fn value(&self, c: isize) -> f64 {
         if c == 0 { return f64::NAN; }
         let mut v = PdhFmtValue::default();
         let mut t = 0;
         if unsafe { PdhGetFormattedCounterValue(c, FMT, &mut t, &mut v) } != 0 || v.cstatus > 1 { f64::NAN } else { v.value }
     }
     /// Fill the shared buffer with every instance of a wildcard counter; returns the count.
-    fn array(&mut self, c: isize) -> usize {
+    pub(crate) fn array(&mut self, c: isize) -> usize {
         if c == 0 { return 0; }
         let (mut size, mut count) = (self.bytes, 0u32);
         let mut r = unsafe { PdhGetFormattedCounterArrayW(c, FMT, &mut size, &mut count, self.buf.as_mut_ptr() as *mut u8) };
@@ -40,14 +40,14 @@ impl Pdh {
         }
         if r == 0 { count as usize } else { 0 }
     }
-    fn item(&self, i: usize) -> f64 {
+    pub(crate) fn item(&self, i: usize) -> f64 {
         unsafe {
             let p = (self.buf.as_ptr() as *const u8).add(i * ITEM);
             if *(p.add(8) as *const u32) > 1 { return f64::NAN; }
             *(p.add(16) as *const f64)
         }
     }
-    fn name(&self, i: usize) -> &[u16] {
+    pub(crate) fn name(&self, i: usize) -> &[u16] {
         unsafe {
             let p = *((self.buf.as_ptr() as *const u8).add(i * ITEM) as *const *const u16);
             if p.is_null() { return &[]; }
@@ -87,14 +87,14 @@ fn num_after(hay: &[u16], tag: &[u16]) -> Option<u32> {
 fn clamp_pct(v: f64) -> f64 { if v.is_nan() { 0.0 } else { v.clamp(0.0, 100.0) } }
 
 #[derive(PartialEq)]
-pub struct GpuInfo { key: Vec<u16>, vram: u64 }
+pub struct GpuInfo { key: Vec<u16>, vram: u64, pub name: String, pub vendor: u32 }
 
 /// One physical disk as PDH names it, e.g. "0 C:" or "1 D: E:".
 pub struct Disk {
     name: Vec<u16>,
     /// Short label for the graph text: first drive letter ("C:") or "#n" when it has none.
     pub label: String,
-    number: u32,
+    pub number: u32,
 }
 
 const GPU_RECHECK_SAMPLES: u32 = 300; // re-enumerate adapters at most every ~5 minutes
@@ -117,6 +117,7 @@ pub struct Sampler {
     layout_changed: bool,
     pub cpu_v: f64, pub cores_v: Vec<f64>, pub gpu_v: Vec<f64>,
     pub disk_v: Vec<f64>, pub rx_v: f64, pub tx_v: f64, pub ram_v: f64,
+    pub ram_used_gb: f64, pub ram_total_gb: f64,
 }
 
 impl Sampler {
@@ -157,10 +158,12 @@ impl Sampler {
             disks: Vec::new(), disk_pdh_order: Vec::new(),
             layout_changed: false,
             cpu_v: 0.0, cores_v: Vec::new(), gpu_v: vec![0.0; n_gpu], disk_v: Vec::new(), rx_v: 0.0, tx_v: 0.0, ram_v: 0.0,
+            ram_used_gb: 0.0, ram_total_gb: 0.0,
         }
     }
 
     pub fn gpu_count(&self) -> usize { self.gpus.len() }
+    pub fn gpus(&self) -> &[GpuInfo] { &self.gpus }
 
     /// True once after the set of cores / disks / graphics cards changed (the graphs need rebuilding).
     pub fn take_layout_changed(&mut self) -> bool { std::mem::take(&mut self.layout_changed) }
@@ -175,7 +178,12 @@ impl Sampler {
         if self.tx != 0 { self.tx_v = self.sum_net(self.tx); }
         if self.want_ram {
             let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-            if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { self.ram_v = m.dwMemoryLoad as f64; }
+            if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+                self.ram_v = m.dwMemoryLoad as f64;
+                const GB: f64 = (1u64 << 30) as f64;
+                self.ram_total_gb = m.rest[0] as f64 / GB; // ullTotalPhys
+                self.ram_used_gb = m.rest[0].saturating_sub(m.rest[1]) as f64 / GB; // total - ullAvailPhys
+            }
         }
     }
 
@@ -351,7 +359,9 @@ fn list_gpus() -> Vec<GpuInfo> {
             if get_desc(a, &mut d) == 0 && d.flags & 2 == 0 {
                 // matches the "luid_0x%08X_0x%08X" part of GPU Engine instance names
                 let key = u16_lower(&format!("luid_0x{:08x}_0x{:08x}", d.luid_high as u32, d.luid_low));
-                if !list.iter().any(|g| g.key == key) { list.push(GpuInfo { key, vram: d.dedicated_video as u64 }); }
+                let n = d.description.iter().position(|&c| c == 0).unwrap_or(d.description.len());
+                let name = String::from_utf16_lossy(&d.description[..n]).trim().to_string();
+                if !list.iter().any(|g| g.key == key) { list.push(GpuInfo { key, vram: d.dedicated_video as u64, name, vendor: d.vendor }); }
             }
             let rel: Release = vfn(a, 2);
             rel(a);
@@ -361,6 +371,6 @@ fn list_gpus() -> Vec<GpuInfo> {
         rel(factory);
     }
     list.sort_by(|a, b| b.vram.cmp(&a.vram));
-    if list.is_empty() { list.push(GpuInfo { key: Vec::new(), vram: 0 }); } // fallback: all adapters combined
+    if list.is_empty() { list.push(GpuInfo { key: Vec::new(), vram: 0, name: "All graphics".into(), vendor: 0 }); } // fallback: all adapters combined
     list
 }

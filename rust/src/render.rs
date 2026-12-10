@@ -14,11 +14,15 @@ pub struct Meter {
     pub is_rate: bool,
     /// Text at the right: (utf-16 text, series colour or 0 for the plain text colour)
     pub values: Vec<(Vec<u16>, u32)>,
+    /// Temperature warning: replaces the label (in the warning colour) and colours the border.
+    pub warn: Option<Vec<u16>>,
+    /// Draw a small drive symbol instead of the text label ([disk] label = icon).
+    pub icon: bool,
 }
 
 impl Meter {
     pub fn new(id: &str, label: &str, n: usize) -> Meter {
-        Meter { id: id.into(), label: label.encode_utf16().collect(), series: Vec::new(), head: 0, n, is_rate: false, values: Vec::new() }
+        Meter { id: id.into(), label: label.encode_utf16().collect(), series: Vec::new(), head: 0, n, is_rate: false, values: Vec::new(), warn: None, icon: label.eq_ignore_ascii_case("icon") }
     }
     pub fn add(&mut self, color: u32, width: f32) -> &mut Series {
         self.series.push(Series { data: vec![0.0; self.n], color, fill: true, line: true, width });
@@ -26,6 +30,50 @@ impl Meter {
     }
     pub fn set(&mut self, i: usize, v: f64) { if let Some(s) = self.series.get_mut(i) { s.data[self.head] = v; } }
     pub fn advance(&mut self) { self.head = (self.head + 1) % self.n; }
+    /// Latest value of a series.
+    pub fn now(&self, si: usize) -> f64 { self.series.get(si).map_or(0.0, |s| s.data[(self.head + self.n - 1) % self.n]) }
+    /// Highest value of a series in the history, and how many samples ago it was (latest wins ties).
+    pub fn peak(&self, si: usize) -> (f64, usize) {
+        let Some(s) = self.series.get(si) else { return (0.0, 0) };
+        let mut best = (f64::MIN, 0);
+        for age in 0..self.n {
+            let v = s.data[(self.head + self.n - 1 - age) % self.n];
+            if v > best.0 { best = (v, age); }
+        }
+        best
+    }
+}
+
+/// What the battery indicator shows.
+#[derive(Clone, Copy, PartialEq)]
+pub struct BatteryView { pub percent: f64, pub charging: bool }
+
+pub const BATTERY_W: f32 = 20.0;
+
+/// Where each graph (and the battery indicator) goes inside a w x h meter.
+pub fn layout(w: i32, h: i32, look: &Look, n: usize, battery: bool) -> (Vec<RectF>, Option<RectF>) {
+    let ph = (h - 2 * look.pad_y) as f32;
+    let top = look.pad_y as f32;
+    let mut right = (w - look.pad_x) as f32;
+    let mut bat = None;
+    if battery {
+        bat = Some(RectF { x: right - BATTERY_W, y: top, w: BATTERY_W, h: ph });
+        right -= BATTERY_W + look.gap as f32;
+    }
+    let left = look.pad_x as f32;
+    let gap = look.gap as f32;
+    let mut rects = Vec::with_capacity(n);
+    if n > 0 {
+        let pw = (right - left - gap * (n - 1) as f32) / n as f32;
+        if pw >= 4.0 && ph >= 4.0 {
+            for i in 0..n {
+                let x0 = (left + i as f32 * (pw + gap)).round();
+                let x1 = (left + i as f32 * (pw + gap) + pw).round();
+                rects.push(RectF { x: x0, y: top, w: x1 - x0, h: ph });
+            }
+        }
+    }
+    (rects, bat)
 }
 
 const PIXEL_FORMAT_32BPP_PARGB: i32 = 0xE200B;
@@ -106,7 +154,7 @@ impl Renderer {
         true
     }
 
-    pub fn render(&mut self, hwnd: HWND, w: i32, h: i32, look: &Look, meters: &[Meter]) {
+    pub fn render(&mut self, hwnd: HWND, w: i32, h: i32, look: &Look, meters: &[Meter], battery: Option<BatteryView>) {
         if w <= 0 || h <= 0 || self.font.is_null() { return; }
         unsafe {
             if !self.ensure(w, h) { return; }
@@ -116,18 +164,9 @@ impl Renderer {
             GdipGraphicsClear(g, if look.background >> 24 == 0 { 0x0100_0000 } else { look.background });
             GdipSetSmoothingMode(g, if look.antialias { 4 } else { 3 });
             GdipSetTextRenderingHint(g, 3); // AntiAliasGridFit: ClearType can't blend onto transparency
-            let n = meters.len() as i32;
-            if n > 0 {
-                let pw = (w - 2 * look.pad_x - look.gap * (n - 1)) as f32 / n as f32;
-                let ph = (h - 2 * look.pad_y) as f32;
-                if pw >= 4.0 && ph >= 4.0 {
-                    for (i, m) in meters.iter().enumerate() {
-                        let x0 = (look.pad_x as f32 + i as f32 * (pw + look.gap as f32)).round();
-                        let x1 = (look.pad_x as f32 + i as f32 * (pw + look.gap as f32) + pw).round();
-                        self.draw_meter(g, RectF { x: x0, y: look.pad_y as f32, w: x1 - x0, h: ph }, m, look);
-                    }
-                }
-            }
+            let (rects, bat) = layout(w, h, look, meters.len(), battery.is_some());
+            for (m, r) in meters.iter().zip(&rects) { self.draw_meter(g, *r, m, look); }
+            if let (Some(b), Some(r)) = (battery, bat) { self.draw_battery(g, r, b, look); }
             GdipDeleteGraphics(g);
             GdiFlush();
 
@@ -163,8 +202,9 @@ impl Renderer {
         for s in &m.series { self.draw_series(g, r, s, m, scale, look); }
         GdipResetClip(g);
 
-        if alpha(look.border) > 0 {
-            let pen = pen(Self::op(look, look.border), 1.0);
+        let border = if m.warn.is_some() { look.warn_color } else { Self::op(look, look.border) };
+        if alpha(border) > 0 {
+            let pen = pen(border, 1.0);
             GdipDrawRectangle(g, pen, r.x, r.y, r.w - 1.0, r.h - 1.0);
             GdipDeletePen(pen);
         }
@@ -172,15 +212,22 @@ impl Renderer {
     }
 
     unsafe fn draw_series(&mut self, g: Ptr, r: RectF, s: &Series, m: &Meter, scale: f64, look: &Look) {
-        let n = m.n;
+        // At most one point per pixel: a long history is squeezed by keeping each pixel's highest
+        // value, so spikes survive and drawing costs the same whatever history_seconds is.
+        let total = m.n;
+        let n = total.min((r.w as usize).max(2));
         if self.line.len() != n { self.line = vec![PointF::default(); n]; self.poly = vec![PointF::default(); n + 2]; }
         let dx = (r.w - 1.0) / (n - 1) as f32;
         let bottom = r.y + r.h - 1.0;
         let span = r.h - 2.0;
         let log = m.is_rate && look.net_log;
         let log_max = (1.0 + scale / 1024.0).log10();
+        let mut peak = (f64::MIN, 0usize);
         for i in 0..n {
-            let v = s.data[(m.head + i) % n];
+            let (a, b) = (i * total / n, ((i + 1) * total / n).max(i * total / n + 1));
+            let mut v = f64::MIN;
+            for k in a..b { v = v.max(s.data[(m.head + k) % total]); }
+            if v >= peak.0 { peak = (v, i); }
             let f = if log { (1.0 + v.max(0.0) / 1024.0).log10() / log_max } else { v / scale };
             let f = if f.is_nan() { 0.0 } else { f.clamp(0.0, 1.0) };
             self.line[i] = PointF { x: r.x + i as f32 * dx, y: bottom - f as f32 * span };
@@ -213,6 +260,34 @@ impl Renderer {
             GdipDrawLines(g, p, self.line.as_ptr(), n as i32);
             GdipDeletePen(p);
         }
+        // peak marker: main series only (not the per-core lines), and only if something happened
+        let minimum = if m.is_rate { look.net_min_scale * 0.05 } else { 1.0 };
+        if look.peak_markers && s.fill && peak.0 >= minimum {
+            let p = self.line[peak.1];
+            let b = brush(lighten(s.color));
+            GdipFillEllipse(g, b, p.x - 1.75, p.y.max(r.y + 1.75) - 1.75, 3.5, 3.5);
+            GdipDeleteBrush(b);
+        }
+    }
+
+    /// Small battery: outline with a fill level, percentage underneath.
+    unsafe fn draw_battery(&mut self, g: Ptr, r: RectF, b: BatteryView, look: &Look) {
+        if alpha(look.graph_bg) > 0 { fill_rect(g, Self::op(look, look.graph_bg), r); }
+        let low = b.percent <= look.battery_low;
+        let fill = if b.charging { look.battery_charging } else if low { look.battery_low_color } else { look.text_color };
+        let (bw, bh) = (r.w - 7.0, 7.0);
+        let (x, y) = (r.x + 3.0, r.y + 3.0);
+        let outline = pen(with_alpha(look.text_color, 200), 1.0);
+        GdipDrawRectangle(g, outline, x, y, bw, bh);
+        GdipDeletePen(outline);
+        fill_rect(g, with_alpha(look.text_color, 200), RectF { x: x + bw + 1.0, y: y + 2.0, w: 1.5, h: bh - 3.0 }); // nub
+        let level = ((bw - 2.0) * (b.percent.clamp(0.0, 100.0) / 100.0) as f32).max(1.0);
+        fill_rect(g, fill, RectF { x: x + 1.5, y: y + 1.5, w: level - 0.5, h: bh - 2.5 });
+        let text: Vec<u16> = format!("{}", b.percent.round() as i64).encode_utf16().collect();
+        let tw = self.measure(g, &text);
+        let mut th = 0.0f32;
+        GdipGetFontHeight(self.font, g, &mut th);
+        self.label(g, &text, r.x + (r.w - tw) / 2.0, (r.y + r.h - th).max(y + bh + 1.0), if low && !b.charging { fill } else { look.text_color }, look);
     }
 
     unsafe fn measure(&self, g: Ptr, s: &[u16]) -> f32 {
@@ -250,11 +325,83 @@ impl Renderer {
             self.label(g, s, x, y, color, look);
             x += w + SPACE;
         }
-        if look.show_labels && !m.label.is_empty() {
+        if let Some(w) = &m.warn {
+            self.label(g, w, r.x + 3.0, y, look.warn_color, look); // always shown
+        } else if look.show_labels && m.icon {
+            let iw = th.round().max(8.0); // drive symbol, as wide as the text is tall
+            if r.x + 3.0 + iw + SPACE <= r.x + r.w - 3.0 - total { draw_drive(g, r.x + 3.0, y, iw, th, look); }
+        } else if look.show_labels && !m.label.is_empty() {
             let lw = self.measure(g, &m.label);
             if r.x + 3.0 + lw + SPACE <= r.x + r.w - 3.0 - total { self.label(g, &m.label, r.x + 3.0, y, look.text_color, look); }
         }
     }
+
+    /// The hover tooltip: lines of (text, colour or 0 for the text colour), drawn on a dark panel
+    /// and shown at screen position (x, y) = top-left. Returns the size used.
+    pub fn render_tip(&mut self, hwnd: HWND, lines: &[(String, u32)], anchor_x: i32, edge_y: i32, above: bool, work: RECT, look: &Look) {
+        if lines.is_empty() || self.font.is_null() { return; }
+        unsafe {
+            // measure on whatever bitmap we have (1x1 at first)
+            if self.bmp.is_null() && !self.ensure(1, 1) { return; }
+            let mut g = null_mut();
+            if GdipGetImageGraphicsContext(self.bmp, &mut g) != 0 { return; }
+            let mut th = 0.0f32;
+            GdipGetFontHeight(self.font, g, &mut th);
+            let texts: Vec<Vec<u16>> = lines.iter().map(|(s, _)| s.encode_utf16().collect()).collect();
+            let tw = texts.iter().map(|t| self.measure(g, t)).fold(0.0f32, f32::max);
+            GdipDeleteGraphics(g);
+            let pad = 6.0;
+            let w = (tw + 2.0 * pad).ceil() as i32 + 1;
+            let line_h = (th * 1.15).ceil();
+            let h = (line_h * texts.len() as f32 + 2.0 * pad - (line_h - th)).ceil() as i32;
+            if !self.ensure(w, h) { return; }
+            if GdipGetImageGraphicsContext(self.bmp, &mut g) != 0 { return; }
+            GdipGraphicsClear(g, 0);
+            GdipSetSmoothingMode(g, 4);
+            GdipSetTextRenderingHint(g, 3);
+            fill_rect(g, 0xF01C_1C1C, RectF { x: 0.0, y: 0.0, w: w as f32, h: h as f32 });
+            let border = pen(0x60FF_FFFF, 1.0);
+            GdipDrawRectangle(g, border, 0.0, 0.0, w as f32 - 1.0, h as f32 - 1.0);
+            GdipDeletePen(border);
+            for (i, (t, (_, c))) in texts.iter().zip(lines).enumerate() {
+                let color = if alpha(*c) > 0 { lighten(*c) } else { look.text_color };
+                let b = brush(color);
+                GdipDrawString(g, t.as_ptr(), t.len() as i32, self.font, &RectF { x: pad, y: pad + i as f32 * line_h, w: 0.0, h: 0.0 }, self.fmt, b);
+                GdipDeleteBrush(b);
+            }
+            GdipDeleteGraphics(g);
+            GdiFlush();
+            let x = (anchor_x - w / 2).clamp(work.left, (work.right - w).max(work.left));
+            let y = if above { edge_y - h - 6 } else { edge_y + 6 };
+            let screen = GetDC(0);
+            let size = SIZE { cx: w, cy: h };
+            let src = POINT::default();
+            let dst = POINT { x, y };
+            let blend = BLENDFUNCTION { op: 0, flags: 0, alpha: 255, format: 1 };
+            UpdateLayeredWindow(hwnd, screen, &dst, &size, self.mem_dc, &src, 0, &blend, 2);
+            ReleaseDC(0, screen);
+        }
+    }
+}
+
+/// A drive: rounded-ish box with an activity light and a slot, sized to a line of text.
+unsafe fn draw_drive(g: Ptr, x: f32, y: f32, w: f32, th: f32, look: &Look) {
+    let h = (th * 0.6).round().max(5.0);
+    let top = (y + (th - h) / 2.0).round() + 0.5;
+    let x = x.round() + 0.5;
+    if alpha(look.shadow) > 0 {
+        let p = pen(look.shadow, 1.0);
+        GdipDrawRectangle(g, p, x + 1.0, top + 1.0, w - 1.0, h);
+        GdipDeletePen(p);
+    }
+    let p = pen(look.text_color, 1.0);
+    GdipDrawRectangle(g, p, x, top, w - 1.0, h);
+    let mid = top + h / 2.0;
+    GdipDrawLine(g, p, x + 2.0, mid, x + w * 0.5, mid);
+    GdipDeletePen(p);
+    let b = brush(look.text_color);
+    GdipFillEllipse(g, b, x + w - 4.5, mid - 1.25, 2.5, 2.5);
+    GdipDeleteBrush(b);
 }
 
 unsafe fn brush(c: u32) -> Ptr { let mut b = null_mut(); GdipCreateSolidFill(c, &mut b); b }

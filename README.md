@@ -6,11 +6,14 @@ A tiny system monitor docked in the **Windows 10 taskbar**, just left of the tra
 
 - **CPU**: total usage as a shaded area plus one line per logical core
 - **GPU**: one line and one % per graphics card (discrete first), measured like Task Manager (busiest engine)
-- **SSD**: one line and % per drive (SSD or HDD), labelled by drive letter
+- **Drives**: one line and % per drive (SSD, HDD or USB), labelled by drive letter, under a small drive symbol
 - **NET**: download and upload lines with live speeds; linear or log scale, auto-scaled to the last minute
 - **RAM**: optional
 - **Works with any hardware**: cores, drives and graphics cards are discovered at start-up from Windows' own lists and re-checked while running. USB drives get a line when plugged in, and >64-thread CPUs are handled
-- 60 seconds of history per graph, so you can see the spikes that happened while you weren't looking
+- 60 seconds of history per graph (up to an hour if you like), so you can see the spikes that happened while you weren't looking. A dot marks each graph's highest point
+- **Hover a graph for details**: each card, drive and direction with its current value, its peak and how long ago it happened; the busiest CPU threads; RAM in GB; temperatures
+- **Temperature warnings, otherwise invisible**: when the CPU or an NVIDIA graphics card runs hot or is being slowed down for heat, that graph's label turns orange and shows the temperature
+- **Battery indicator** on PCs with a battery (can be turned off)
 - **Transparent taskbar**: `clear`, `tint`, `blur`, `acrylic` or `opaque`; switches back to the normal look while Start / Search / Task View is open or a window is maximised or fullscreen on that screen
 - Everything is styled from a plain `Glassbar.ini` (colours, opacity, sizes, fonts, graph style, history length...) and **reloads live** when you save it
 
@@ -22,9 +25,9 @@ Written in Rust directly on the Win32 API (no runtime, no UI framework):
 |---|---|
 | Executable | ~450 KB, single file |
 | Private memory | ~6 MB |
-| CPU | ~0.25% of one core (measuring once per second) |
+| CPU | ~0.15–0.25% of one core (measuring once per second) |
 
-Almost all of that CPU time is Windows' own performance counters producing the numbers. Drawing is GDI+ into a 32-bit bitmap shown with `UpdateLayeredWindow` once per second. (With the debug log on it is roughly double.)
+Almost all of that CPU time is Windows' own performance counters producing the numbers. Drawing is GDI+ into a 32-bit bitmap shown with `UpdateLayeredWindow` once per second; long histories are squeezed to one point per pixel, so they cost the same. Temperatures are read once a minute. (With the debug log on it costs a little more.)
 
 ## Use
 
@@ -47,10 +50,12 @@ If you were using TranslucentTB, quit it first, or set `[taskbar] style = normal
 |---|---|
 | `[taskbar]` | transparency style and tint colour, whether to go back to normal for Start / maximised windows, how often to re-apply |
 | `[layout]` | total width (max 600 px), which graphs and in what order (`cpu,gpu,disk,net`, plus `ram`), gaps, padding, horizontal nudge |
-| `[look]` | background, graph opacity, graph background / border / grid colours, `filled`, `line` or `bars`, line width, antialiasing |
+| `[look]` | background, graph opacity, graph background / border / grid colours, `filled`, `line` or `bars`, line width, antialiasing, peak dots, hover tooltip |
 | `[text]` | font, size, bold, colour, shadow, position, labels on/off, numbers coloured per line |
 | `[timing]` | how often to measure, how many seconds of history |
 | `[cpu]` `[gpu]` `[disk]` `[net]` `[ram]` | labels and colours; per-core lines and their colour fade; network units (bytes or bits), scale (linear or log), minimum scale, adapters to ignore |
+| `[temps]` | temperature warnings on/off, how often to read (default 60 s), warning temperatures for CPU and GPU, warn on heat throttling, warning colour |
+| `[battery]` | `auto` (only if there is a battery), `true` or `false`; low level and colours |
 | `[debug]` | `log = true` writes a debug log (below) |
 
 Colours are `#RRGGBB` or `#AARRGGBB` (AA = opacity) or `none`.
@@ -95,6 +100,7 @@ Release builds are made by [GitHub Actions](.github/workflows/build.yml) from th
 - **Docking**: the task-button strip (`MSTaskSwWClass`) is narrowed to leave a gap next to the tray, and Glassbar's window sits in it. The window is a layered popup *owned by* `Shell_TrayWnd` and kept directly above it, not a child inside it: as a child, Explorer's taskbar thread could get stuck repainting around it and freeze the taskbar (no clicks, no redraw) for up to minutes. Position is re-checked every 100 ms in case Explorer re-lays out the taskbar, and the window is recreated if Explorer restarts. *Exit* gives the space back.
 - **Transparency and clicks**: per-pixel alpha with `UpdateLayeredWindow`. Every pixel is drawn with at least alpha 1, so the whole meter takes its own clicks (right-click menu, double-click for Task Manager).
 - **Taskbar style**: `SetWindowCompositionAttribute` accent policy, re-applied on window events and every `refresh_ms`. Going back to Explorer's own look is a `WM_DWMCOMPOSITIONCHANGED` to the taskbar, which makes it re-apply its accent without re-theming everything.
+- **Temperatures**: the CPU's comes from the ACPI thermal zones (`Thermal Zone Information` counters, which also say when Windows is slowing the CPU down for heat): no driver or admin rights. NVIDIA cards are read through the driver's `nvml.dll`, but only if the card was busy since the last read (asking a sleeping laptop GPU wakes it up), and in a short-lived copy of Glassbar (`Glassbar.exe --gpu-temps`) because NVML keeps ~21 MB of memory once loaded. AMD and Intel graphics have no public way to read their temperature; built-in graphics share the CPU's thermal zone.
 - **Data**: PDH counters (`Processor Information`, `GPU Engine`, `PhysicalDisk`, `Network Interface`); the cores, disks and adapters on screen follow the counters' instance lists. GPU adapters and their names/VRAM come from DXGI. Querying engines directly with `D3DKMTQueryStatistics` was measured and turned out more expensive than the counters on AMD drivers.
 
 ## Limitations
