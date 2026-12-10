@@ -13,7 +13,7 @@ path = "src/main.rs"
 windows-targets = "0.52"   # import libraries for the Win32 DLLs; all bindings are hand-written in ffi.rs
 
 [build-dependencies]
-embed-manifest = "1.4"     # Win8+ manifest (needed for layered child windows) + per-monitor DPI
+embed-manifest = "1.4"     # Win8+ manifest + per-monitor DPI
 
 [profile.release]
 opt-level = 3

@@ -88,6 +88,8 @@ cargo build --release
 
 `rust\build.cmd` builds, copies the exe to the repo root and restarts it.
 
+Release builds are made by [GitHub Actions](.github/workflows/build.yml) from the tagged commit, with the MSVC toolchain and a statically linked C runtime (no Visual C++ Redistributable needed). Each release has `Glassbar.exe.sha256` next to the exe, and the workflow run shows the same hash, so you can check the download was built from this source.
+
 ## How it works
 
 - **Docking**: the task-button strip (`MSTaskSwWClass`) is narrowed to leave a gap next to the tray, and Glassbar's window sits in it. The window is a layered popup *owned by* `Shell_TrayWnd` and kept directly above it, not a child inside it: as a child, Explorer's taskbar thread could get stuck repainting around it and freeze the taskbar (no clicks, no redraw) for up to minutes. Position is re-checked every 100 ms in case Explorer re-lays out the taskbar, and the window is recreated if Explorer restarts. *Exit* gives the space back.

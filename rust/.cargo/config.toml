@@ -1,0 +1,4 @@
+# MSVC builds: link the C runtime statically so Glassbar.exe stays a single file
+# that runs without the Visual C++ Redistributable installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
