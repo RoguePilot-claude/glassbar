@@ -636,9 +636,16 @@ impl App {
     }
 }
 
+/// The window's z-order band (1 = desktop, higher = Start / Search / immersive UI), 0 if unknown.
+/// GetWindowBand is undocumented: looked up at run time, as MSVC's user32.lib doesn't export it.
 fn band_of(w: HWND) -> u32 {
+    type GetWindowBand = unsafe extern "system" fn(HWND, *mut u32) -> BOOL;
+    thread_local! { static F: Option<GetWindowBand> = {
+        let f = unsafe { proc_address("user32.dll", b"GetWindowBand\0") };
+        if f == 0 { None } else { Some(unsafe { std::mem::transmute::<usize, GetWindowBand>(f) }) }
+    }; }
     let mut b = 0u32;
-    unsafe { GetWindowBand(w, &mut b) };
+    F.with(|f| if let Some(f) = f { unsafe { f(w, &mut b) }; });
     b
 }
 
