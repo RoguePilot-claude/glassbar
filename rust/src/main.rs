@@ -7,6 +7,7 @@ mod ffi;
 mod log;
 mod render;
 mod sampler;
+mod sight;
 mod styler;
 mod thermal;
 
@@ -20,7 +21,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Instant, SystemTime};
 use styler::Styler;
 use thermal::Thermal;
-use config::Battery;
+use config::{Battery, StartLook};
 
 const TIMER_LAYOUT: usize = 1;
 const TIMER_SAMPLE: usize = 2;
@@ -28,14 +29,19 @@ const TIMER_STYLE: usize = 3;
 const TIMER_TEMPS: usize = 4;
 const WM_APP_MENU: u32 = WM_APP + 1;
 const WM_APP_TASKMGR: u32 = WM_APP + 3;
+const WM_APP_RECHECK: u32 = WM_APP + 4; // re-decide whether the meter shows (queued by window events)
+const WM_APP_APPBAR: u32 = WM_APP + 5;  // Explorer's appbar notices: fullscreen app opened / closed, auto-hide toggled
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static HOST: Cell<HWND> = const { Cell::new(0) };
+    static APPBAR: Cell<HWND> = const { Cell::new(0) }; // hidden window registered as the appbar (not HOST: see appbar())
     static METER: Cell<HWND> = const { Cell::new(0) };
     static TRACKING: Cell<bool> = const { Cell::new(false) }; // asked for WM_MOUSELEAVE
+    static RECHECK_QUEUED: Cell<bool> = const { Cell::new(false) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) }; // broadcast when Explorer (re)starts
 }
 
 /// Run `f` on the app unless it is already borrowed (re-entrant callback) - then just skip.
@@ -56,6 +62,8 @@ struct App {
     min: HWND,
     meter: HWND,
     placed: RECT,
+    tb_band: u32,      // taskbar's z-order band, for the debug log
+    owner_lost: bool,  // meter no longer owned by the taskbar (logged once)
     covered: bool, // taskbar out of sight (fullscreen window, auto-hide): meter hidden with it
     ticks: u32,
     // hover tooltip
@@ -85,7 +93,7 @@ impl App {
         let mut app = App {
             cfg_path, cfg_time: None, look, meters: Vec::new(), sampler,
             renderer: Renderer::new(), styler: Styler::new(),
-            taskbar: 0, bar: 0, min: 0, meter: 0, placed: RECT::default(), covered: false, ticks: 0,
+            taskbar: 0, bar: 0, min: 0, meter: 0, placed: RECT::default(), tb_band: 0, owner_lost: false, covered: false, ticks: 0,
             tip: 0, tip_r: Renderer::new(), hover: None,
             thermal: None, temps_first: true, gpu_busy: Vec::new(), power: None, battery: None,
         };
@@ -99,8 +107,8 @@ impl App {
     fn log_header(&self) {
         let l = &self.look;
         log::write(&format!("==== Glassbar {} debug log on ====", env!("CARGO_PKG_VERSION")));
-        log::write(&format!("taskbar style {} colour #{:08X}, normal with Start {}, normal when maximised {}, refresh {} ms",
-            l.tb_style, l.tb_color, l.tb_normal_shell, l.tb_normal_max, l.tb_refresh_ms));
+        log::write(&format!("taskbar style {} colour #{:08X}, look with Start open {}, normal when maximised {}, refresh {} ms",
+            l.tb_style, l.tb_color, l.tb_start_look.key(), l.tb_normal_max, l.tb_refresh_ms));
         log::write(&format!("graphs {:?}, width {}, sample every {} ms", l.order, l.width, l.sample_ms));
         let s = &self.sampler;
         log::write(&format!("found {} cores, {} GPU(s), drives {:?}", s.cores_v.len(), s.gpu_count(),
@@ -135,7 +143,7 @@ impl App {
         }
         let l = &self.look;
         if log::enable(l.debug_log) { self.log_header(); } else { dbg_log!("config reloaded"); }
-        self.styler.configure(&l.tb_style, l.tb_color, l.tb_normal_shell, l.tb_normal_max);
+        self.styler.configure(&l.tb_style, l.tb_color, l.tb_start_look, l.tb_normal_max);
         self.placed = RECT::default(); // force re-layout + redraw
     }
 
@@ -450,8 +458,42 @@ impl App {
             let tb = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
             if tb == 0 { return; } // explorer restarting
 
-            let ok = self.meter != 0 && IsWindow(self.meter) != 0 && GetParent(self.meter) == tb && IsWindow(self.min) != 0;
-            if !ok {
+            // Re-create only when the meter or the taskbar window is really gone. Explorer restarting gives
+            // the taskbar a new handle. Checking the meter's owner instead (1.3.0) misfired: while Start or
+            // Search opened over a fullscreen window the owner check failed every tick, destroying and
+            // re-creating the meter (and its hidden state) for minutes.
+            let broken = if self.meter == 0 { Some("none yet") }
+                else if IsWindow(self.meter) == 0 { Some("meter window gone") }
+                else if tb != self.taskbar { Some("taskbar replaced (Explorer restarted)") }
+                else if IsWindow(self.min) == 0 { Some("task buttons gone") }
+                else { None };
+            if broken.is_none() {
+                let owner = GetWindow(self.meter, 4 /* GW_OWNER */);
+                if owner != tb {
+                    // keep it owned by the taskbar (so Windows stacks it with the taskbar), without a rebuild
+                    if !self.owner_lost && log::on() {
+                        let o = if owner == 0 { "none".to_string() } else { log::describe(owner) };
+                        dbg_log!("meter owner is {o}, not the taskbar (taskbar band {}): setting it back", band_of(tb));
+                    }
+                    self.owner_lost = true;
+                    SetWindowLongPtrW(self.meter, -8 /* GWLP_HWNDPARENT */, tb);
+                } else if self.owner_lost {
+                    self.owner_lost = false;
+                    dbg_log!("meter owned by the taskbar again");
+                }
+            }
+            // Start / Search over a fullscreen app lifts the taskbar into a z-order band (6) that only signed
+            // uiAccess programs can enter: the meter stays just underneath it. Make the taskbar see-through
+            // meanwhile so the meter shows through it.
+            let b = band_of(tb);
+            if b != self.tb_band {
+                dbg_log!("taskbar z-order band {} -> {b} (1 = desktop; higher = Start / immersive, where the meter can't follow)", self.tb_band);
+                self.tb_band = b;
+                self.styler.lifted = if b > 1 { tb } else { 0 };
+                self.styler.apply();
+            }
+            if let Some(why) = broken {
+                dbg_log!("(re)creating the meter: {why}");
                 if self.meter != 0 && IsWindow(self.meter) != 0 { DestroyWindow(self.meter); }
                 self.meter = 0;
                 METER.set(0);
@@ -498,14 +540,15 @@ impl App {
             let r = RECT { left: x, top: r_bar.top, right: x + want, bottom: r_bar.bottom };
             // Only show while the taskbar itself can be seen: hide under fullscreen videos, games and
             // apps on its screen, and while an auto-hiding taskbar is tucked away.
-            if let Some((why, w)) = self.taskbar_out_of_sight(&r_tb) {
-                if !self.covered {
+            // Decided from scratch on every call: nothing about the previous state is trusted.
+            if let Some(hidden) = self.taskbar_out_of_sight(&r_tb) {
+                if !self.covered || IsWindowVisible(self.meter) != 0 {
                     self.covered = true;
                     self.hide_tip();
                     ShowWindow(self.meter, 0);
                     if log::on() {
-                        let by = if w != 0 { format!(" by {}", log::describe(w)) } else { String::new() };
-                        dbg_log!("meter hidden: {why}{by}");
+                        let by = if hidden.by() != 0 { format!(" by {}", log::describe(hidden.by())) } else { String::new() };
+                        dbg_log!("meter hidden: {}{by}", hidden.why());
                     }
                 }
                 return;
@@ -519,16 +562,30 @@ impl App {
             // Explorer re-stacks it without its owned windows, which would leave us underneath:
             // hidden by a solid taskbar and not getting clicks.
             let tb_top = GetWindowLongW(self.taskbar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
-            if !tb_top && GetWindowLongW(self.meter, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 {
-                SetWindowPos(self.meter, -2 /* HWND_NOTOPMOST */, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE);
-                dbg_log!("taskbar is not always-on-top: meter no longer always-on-top");
+            let meter_top = GetWindowLongW(self.meter, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            match sight::band(tb_top, meter_top) {
+                sight::Band::MakeTopmost => {
+                    // 1.3.0 never did this: after a fullscreen window the meter stayed non-topmost under the
+                    // topmost taskbar, and inserting it after a topmost window silently did nothing
+                    SetWindowPos(self.meter, -1 /* HWND_TOPMOST */, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE);
+                    dbg_log!("taskbar is always-on-top again: meter always-on-top");
+                }
+                sight::Band::MakeNotTopmost => {
+                    SetWindowPos(self.meter, -2 /* HWND_NOTOPMOST */, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE);
+                    dbg_log!("taskbar is not always-on-top: meter no longer always-on-top");
+                }
+                sight::Band::Keep => {}
             }
             if !above(self.meter, self.taskbar) {
                 let prev = GetWindow(self.taskbar, 3 /* GW_HWNDPREV */);
-                let after = if prev == 0 || prev == self.meter { if tb_top { -1 /* HWND_TOPMOST */ } else { 0 /* HWND_TOP */ } } else { prev };
+                let prev_top = prev != 0 && GetWindowLongW(prev, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+                // inserting after a window from the other band would move the meter into that band
+                let after = if prev == 0 || prev == self.meter || prev == self.tip || prev_top != tb_top { if tb_top { -1 /* HWND_TOPMOST */ } else { 0 /* HWND_TOP */ } } else { prev };
                 SetWindowPos(self.meter, after, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE /* NOSIZE | NOMOVE */);
-                dbg_log!("meter was under the taskbar: raised");
+                if above(self.meter, self.taskbar) { dbg_log!("meter was under the taskbar: raised"); }
+                else { dbg_log!("meter is under the taskbar and raising it failed (inserted after {after:#x})"); }
             }
+            if IsWindowVisible(self.meter) == 0 { self.placed = RECT::default(); } // hidden behind our back: show below
             if r != self.placed {
                 dbg_log!("meter placed at x {}..{}, y {}..{} (screen)", r.left, r.right, r.top, r.bottom);
                 SetWindowPos(self.meter, 0, r.left, r.top, r.w(), r.h(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -538,25 +595,23 @@ impl App {
         }
     }
 
-    /// Why the main taskbar can't be seen right now, if it can't (and the window hiding it).
-    fn taskbar_out_of_sight(&self, r_tb: &RECT) -> Option<(&'static str, HWND)> {
+    /// Why the main taskbar can't be seen right now, if it can't. Gathers the inputs; sight.rs decides.
+    fn taskbar_out_of_sight(&self, r_tb: &RECT) -> Option<sight::Hidden> {
         unsafe {
-            if IsWindowVisible(self.taskbar) == 0 { return Some(("taskbar hidden", 0)); }
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, monitor: RECT::default(), work: RECT::default(), flags: 0 };
             if GetMonitorInfoW(MonitorFromWindow(self.taskbar, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 { return None; }
             let m = mi.monitor;
-            // auto-hide: Explorer slides the taskbar off the screen, leaving a couple of pixels
-            let on_screen = r_tb.bottom.min(m.bottom) - r_tb.top.max(m.top);
-            if on_screen * 2 < r_tb.h() { return Some(("taskbar auto-hidden", 0)); }
-            // a fullscreen window stacked above the taskbar on its screen
-            let own = [self.meter, self.tip, HOST.get()];
+            let own = [self.meter, self.tip, HOST.get(), APPBAR.get()];
+            // windows stacked above the taskbar; only screen-sized ones are looked at closely
+            let mut above = Vec::new();
             let mut w = self.taskbar;
             for _ in 0..5000 {
                 w = GetWindow(w, 3 /* GW_HWNDPREV */);
                 if w == 0 { break; }
-                if covers_screen(w, &m, &own) { return Some(("fullscreen window over the taskbar", w)); }
+                if let Some(info) = win_info(w, &m, &own) { above.push(info); }
             }
-            None
+            let fg = win_info(GetForegroundWindow(), &m, &own);
+            sight::out_of_sight(IsWindowVisible(self.taskbar) != 0, r_tb, &m, &above, fg.as_ref())
         }
     }
 
@@ -581,17 +636,25 @@ impl App {
     }
 }
 
-/// A window that fills the whole screen `m` and can be seen: fullscreen videos, games, slide shows.
-/// Click-through and tool overlays (e.g. graphics-driver overlays), cloaked UWP windows and the
-/// desktop don't count.
-unsafe fn covers_screen(w: HWND, m: &RECT, own: &[HWND]) -> bool {
-    if own.contains(&w) || IsWindowVisible(w) == 0 || IsIconic(w) != 0 { return false; }
+fn band_of(w: HWND) -> u32 {
+    let mut b = 0u32;
+    unsafe { GetWindowBand(w, &mut b) };
+    b
+}
+
+/// What sight.rs needs to know about `w`, for windows that are at least as big as the screen `m`
+/// (anything smaller can't hide the taskbar, so the costlier style / DWM / class calls are skipped).
+unsafe fn win_info(w: HWND, m: &RECT, own: &[HWND]) -> Option<sight::Win> {
+    if w == 0 || own.contains(&w) || IsWindowVisible(w) == 0 { return None; }
     let mut r = RECT::default();
-    if GetWindowRect(w, &mut r) == 0 || r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom { return false; }
-    if GetWindowLongW(w, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 { return false; }
+    if GetWindowRect(w, &mut r) == 0 || r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom { return None; }
     let mut cloaked = 0i32;
-    if DwmGetWindowAttribute(w, 14 /* DWMWA_CLOAKED */, &mut cloaked as *mut i32 as Ptr, 4) == 0 && cloaked != 0 { return false; }
-    !matches!(class_name(w).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    let cloaked = DwmGetWindowAttribute(w, 14 /* DWMWA_CLOAKED */, &mut cloaked as *mut i32 as Ptr, 4) == 0 && cloaked != 0;
+    Some(sight::Win {
+        hwnd: w, rect: r, visible: true, minimized: IsIconic(w) != 0, cloaked,
+        overlay: GetWindowLongW(w, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0,
+        shell: matches!(class_name(w).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"),
+    })
 }
 
 /// Is `w` above `other` in z-order?
@@ -630,11 +693,17 @@ fn rate(bytes_per_sec: f64, bits: bool) -> String {
 fn show_menu(x: i32, y: i32) {
     let host = HOST.get();
     let auto = is_autostart();
+    let start_look = with_app(|a| a.look.tb_start_look).unwrap_or(StartLook::Normal);
     let cmd = unsafe {
         let m = CreatePopupMenu();
+        let sub = CreatePopupMenu();
+        for (id, look, text) in [(10, StartLook::SeeThrough, "See-through (graphs stay visible)"), (11, StartLook::Tint, "Dark tint (graphs dimmed)"), (12, StartLook::Normal, "Windows look (graphs hidden)")] {
+            AppendMenuW(sub, MF_STRING | if look == start_look { MF_CHECKED } else { 0 }, id, wide(text).as_ptr());
+        }
         AppendMenuW(m, MF_STRING, 1, wide("Edit look (Glassbar.ini)").as_ptr());
         AppendMenuW(m, MF_STRING, 2, wide("Reload config").as_ptr());
         AppendMenuW(m, MF_STRING | if auto { MF_CHECKED } else { 0 }, 3, wide("Start with Windows").as_ptr());
+        AppendMenuW(m, 0x10 /* MF_POPUP */, sub as usize, wide("Taskbar while Start is open").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
         AppendMenuW(m, MF_STRING, 4, wide("Task Manager").as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
@@ -647,7 +716,7 @@ fn show_menu(x: i32, y: i32) {
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, 0, host, null());
         dbg_log!("menu closed (choice {cmd})");
         PostMessageW(host, WM_NULL, 0, 0);
-        DestroyMenu(m);
+        DestroyMenu(m); // destroys the submenu with it
         cmd
     };
     match cmd {
@@ -659,6 +728,13 @@ fn show_menu(x: i32, y: i32) {
             let on = !log::on();
             with_app(|a| {
                 set_ini_value(&a.cfg_path, "debug", "log", if on { "true" } else { "false" });
+                a.load_config();
+            });
+        }
+        10..=12 => {
+            let look = [StartLook::SeeThrough, StartLook::Tint, StartLook::Normal][cmd as usize - 10];
+            with_app(|a| {
+                set_ini_value(&a.cfg_path, "taskbar", "start_look", look.key());
                 a.load_config();
             });
         }
@@ -753,6 +829,30 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, w: usize, l: isize) -> is
         }
         WM_APP_MENU => { show_menu(w as isize as i32, l as i32); 0 }
         WM_APP_TASKMGR => { shell_open("taskmgr.exe", ""); 0 }
+        WM_APP_RECHECK => {
+            RECHECK_QUEUED.set(false);
+            let t0 = Instant::now();
+            with_app(|a| a.ensure_docked());
+            slow_check(t0, "show/hide check");
+            0
+        }
+        WM_APP_APPBAR => {
+            dbg_log!("Explorer notice {}{}", match w { 0 => "ABN_STATECHANGE", 1 => "ABN_POSCHANGED", 2 => "ABN_FULLSCREENAPP", _ => "other" },
+                if w == 2 { if l != 0 { " (fullscreen app opened)" } else { " (fullscreen app closed)" } } else { "" });
+            request_recheck();
+            0
+        }
+        0x007E /* WM_DISPLAYCHANGE */ | 0x001A /* WM_SETTINGCHANGE */ => { request_recheck(); DefWindowProcW(h, msg, w, l) }
+        0x0218 /* WM_POWERBROADCAST */ => {
+            if w == 0x7 /* PBT_APMRESUMESUSPEND */ || w == 0x12 /* PBT_APMRESUMEAUTOMATIC */ { dbg_log!("resumed from sleep"); request_recheck(); }
+            1
+        }
+        _ if msg != 0 && msg == TASKBAR_CREATED.get() && h == HOST.get() => {
+            dbg_log!("Explorer restarted (TaskbarCreated)");
+            appbar(true); // Explorer forgets appbars when it restarts
+            request_recheck();
+            0
+        }
         _ => DefWindowProcW(h, msg, w, l),
     }
 }
@@ -786,9 +886,34 @@ unsafe extern "system" fn meter_proc(h: HWND, msg: u32, w: usize, l: isize) -> i
 
 unsafe extern "system" fn win_event(_hook: HANDLE, ev: u32, h: HWND, _obj: i32, _child: i32, _thread: u32, _time: u32) {
     let t0 = Instant::now();
-    // restyle the taskbar, and hide / show the meter with it straight away (else within 100 ms)
-    if with_app(|a| { a.styler.on_event(ev, h); a.ensure_docked(); }).is_none() { dbg_log!("event {} skipped (busy)", log::event_name(ev)); }
+    // restyle the taskbar now; hide / show the meter on the next pass of the message loop, which runs
+    // even when this callback arrives re-entrantly while the app is busy
+    if ev < 0x8000 && with_app(|a| a.styler.on_event(ev, h)).is_none() { dbg_log!("event {} skipped (busy)", log::event_name(ev)); }
+    request_recheck();
     slow_check(t0, "window event");
+}
+
+/// Window shown / hidden: only top-level windows matter.
+unsafe extern "system" fn object_event(_hook: HANDLE, _ev: u32, h: HWND, obj: i32, child: i32, _thread: u32, _time: u32) {
+    if obj == 0 /* OBJID_WINDOW */ && child == 0 && h != 0 && GetWindowLongW(h, -16 /* GWL_STYLE */) as u32 & 0x4000_0000 /* WS_CHILD */ == 0 { request_recheck(); }
+}
+
+/// Queue one show/hide check; bursts of events (a window being dragged) collapse into one.
+fn request_recheck() {
+    if !RECHECK_QUEUED.replace(true) && unsafe { PostMessageW(HOST.get(), WM_APP_RECHECK, 0, 0) } == 0 { RECHECK_QUEUED.set(false); }
+}
+
+/// Register (or drop) a hidden window as an appbar that reserves no space, so Explorer tells us
+/// when it decides a fullscreen app has opened or closed (ABN_FULLSCREENAPP). Not HOST: HOST takes
+/// the foreground for the right-click menu, and Explorer raises the taskbar (with the meter, which
+/// it owns) when an appbar is activated, putting the graphs over the menu.
+fn appbar(on: bool) {
+    let mut d = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: APPBAR.get(), uCallbackMessage: WM_APP_APPBAR, uEdge: 0, rc: RECT::default(), lParam: 0 };
+    unsafe {
+        if on { SHAppBarMessage(1 /* ABM_REMOVE */, &mut d); } // in case Explorer still has us
+        let r = SHAppBarMessage(if on { 0 /* ABM_NEW */ } else { 1 /* ABM_REMOVE */ }, &mut d);
+        if on { dbg_log!("appbar notices {}", if r != 0 { "on" } else { "unavailable" }); }
+    }
 }
 
 /// Debug: note anything that kept Glassbar's thread busy.
@@ -816,6 +941,7 @@ fn main() {
         // Hidden top-level window: owns the timers and the menu.
         let host = CreateWindowExW(WS_EX_TOOLWINDOW, host_cls.as_ptr(), wide("Glassbar").as_ptr(), WS_POPUP, 0, 0, 0, 0, 0, 0, inst, null_mut());
         HOST.set(host);
+        APPBAR.set(CreateWindowExW(WS_EX_TOOLWINDOW, host_cls.as_ptr(), wide("Glassbar appbar").as_ptr(), WS_POPUP, 0, 0, 0, 0, 0, 0, inst, null_mut()));
 
         APP.with(|c| *c.borrow_mut() = Some(App::new()));
         SetTimer(host, TIMER_LAYOUT, 100, null_mut());
@@ -823,13 +949,20 @@ fn main() {
         // foreground changes, move/resize end, minimise/restore: when explorer resets its look
         // and when maximised windows come and go
         let hook = SetWinEventHook(0x0003, 0x0017, 0, Some(win_event), 0, 0, 0 /* WINEVENT_OUTOFCONTEXT */);
+        // windows shown / hidden (0x8002..0x8003). No move / resize (LOCATIONCHANGE) hook: it delivers every
+        // cursor move system-wide and doubled Glassbar's CPU; a window going fullscreen without a focus
+        // change is reported by Explorer's ABN_FULLSCREENAPP notice instead, and the 100 ms tick backs it up.
+        let hook_show = SetWinEventHook(0x8002, 0x8003, 0, Some(object_event), 0, 0, 0x2 /* OUTOFCONTEXT | SKIPOWNPROCESS */);
+        TASKBAR_CREATED.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+        appbar(true);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if hook != 0 { UnhookWinEvent(hook); }
+        for h in [hook, hook_show] { if h != 0 { UnhookWinEvent(h); } }
+        appbar(false);
         with_app(|a| a.quit());
     }
 }

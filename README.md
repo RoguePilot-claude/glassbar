@@ -15,7 +15,8 @@ A tiny system monitor docked in the **Windows 10 taskbar**, just left of the tra
 - **Temperature warnings, otherwise invisible**: when the CPU or an NVIDIA graphics card runs hot or is being slowed down for heat, that graph's label turns orange and shows the temperature
 - **Battery indicator** on PCs with a battery (can be turned off)
 - **Gets out of the way**: hides while a fullscreen video, game or app covers the taskbar's screen, and while an auto-hiding taskbar is tucked away; comes back with the taskbar
-- **Transparent taskbar**: `clear`, `tint`, `blur`, `acrylic` or `opaque`; switches back to the normal look while Start / Search / Task View is open or a window is maximised or fullscreen on that screen
+- **Transparent taskbar**: `clear`, `tint`, `blur`, `acrylic` or `opaque`; switches back to the normal look while a window is maximised or fullscreen on that screen
+- **While Start is open** (right-click menu, or `start_look` in `[taskbar]`): Windows lifts the taskbar above the graphs whenever Start / Search / Task View opens, so a solid taskbar hides them. Pick `see-through` (default: graphs stay visible), `tint` (half-transparent dark, graphs dimmed) or `normal` (Windows' look, graphs hidden until Start closes; over a fullscreen app it goes see-through anyway). Replaces `normal_when_start_open`, which is still read if `start_look` is missing
 - Everything is styled from a plain `Glassbar.ini` (colours, opacity, sizes, fonts, graph style, history length...) and **reloads live** when you save it
 
 ## How light is it?
@@ -34,7 +35,7 @@ Almost all of that CPU time is Windows' own performance counters producing the n
 
 1. Download `Glassbar.exe` from [Releases](https://github.com/RoguePilot-claude/glassbar/releases/latest) (or build it) and put it in a folder you can write to.
 2. Run it. It creates `Glassbar.ini` next to itself on first run. Windows SmartScreen may warn because the exe isn't signed: *More info → Run anyway*.
-3. **Right-click the graphs** for: *Edit look*, *Reload config*, *Start with Windows*, *Task Manager*, *Debug log*, *Exit*.
+3. **Right-click the graphs** for: *Edit look*, *Reload config*, *Start with Windows*, *Taskbar while Start is open* (see-through / dark tint / Windows look), *Task Manager*, *Debug log*, *Exit*.
    **Double-click** opens Task Manager.
 
 If you were using TranslucentTB, quit it first, or set `[taskbar] style = normal` in the ini to leave the taskbar alone.
@@ -49,7 +50,7 @@ If you were using TranslucentTB, quit it first, or set `[taskbar] style = normal
 
 | Section | What it controls |
 |---|---|
-| `[taskbar]` | transparency style and tint colour, whether to go back to normal for Start / maximised windows, how often to re-apply |
+| `[taskbar]` | transparency style and tint colour, the look while Start is open (`start_look`: `see-through`, `tint` or `normal`), whether to go back to normal for maximised windows, how often to re-apply |
 | `[layout]` | total width (max 600 px), which graphs and in what order (`cpu,gpu,disk,net`, plus `ram`), gaps, padding, horizontal nudge |
 | `[look]` | background, graph opacity, graph background / border / grid colours, `filled`, `line` or `bars`, line width, antialiasing, peak dots, hover tooltip |
 | `[text]` | font, size, bold, colour, shadow, position, labels on/off, numbers coloured per line |
@@ -67,7 +68,8 @@ Colours are `#RRGGBB` or `#AARRGGBB` (AA = opacity) or `none`.
 
 Tick **Debug log** in the right-click menu (or set `[debug] log = true`) and Glassbar writes `Glassbar.log` next to itself, with millisecond timestamps:
 
-- each time the taskbar switches between see-through and normal, and why (Start open, or which maximised/fullscreen window);
+- each time the taskbar switches between styled and normal, and why (Start open and which `start_look`, or which maximised/fullscreen window);
+- each time the graphs hide or come back, and why (which fullscreen window, auto-hide), Explorer's fullscreen notices, and the taskbar's z-order band (`1 -> 6` while Start is open);
 - the window events that triggered it;
 - right-clicks on the graphs and the menu opening and closing;
 - task-button strip resizes and meter placement;
@@ -80,6 +82,8 @@ If something goes wrong, note the time and look at the lines just before it. The
 
 - **Taskbar stops responding to clicks** (versions before 1.1.1): update. Older versions put the graphs inside the taskbar's own window, which could make Explorer freeze it for up to a few minutes.
 - **The taskbar flickers between looks / isn't transparent**: another tool (TranslucentTB, StartIsBack, ...) is also setting the taskbar style. Quit it, or set `[taskbar] style = normal`.
+- **Graphs stay over a fullscreen video, or stay hidden after leaving one** (1.3.0): update to 1.3.1.
+- **Graphs disappear while Start is open**: `start_look = normal` keeps Windows' solid look, which covers them. Pick *See-through* or *Dark tint* under *Taskbar while Start is open*.
 - **Graphs missing after Explorer restarts**: they come back within a fraction of a second; if not, *Exit* and start Glassbar again.
 - **A network adapter is counted twice** (VPN, virtual machines): add part of its name to `[net] exclude`.
 
@@ -94,11 +98,13 @@ cargo build --release
 
 `rust\build.cmd` builds, copies the exe to the repo root and restarts it.
 
+`cargo test --release` runs the unit tests for the show / hide decisions. [docs/TESTING.md](docs/TESTING.md) has the manual checklist (fullscreen videos, games, multi-monitor, auto-hide, sleep, Explorer restart) and the live z-order probe in `tools/`.
+
 Release builds are made by [GitHub Actions](.github/workflows/build.yml) from the tagged commit, with the MSVC toolchain and a statically linked C runtime (no Visual C++ Redistributable needed). Each release has `Glassbar.exe.sha256` next to the exe, and the workflow run shows the same hash, so you can check the download was built from this source.
 
 ## How it works
 
-- **Docking**: the task-button strip (`MSTaskSwWClass`) is narrowed to leave a gap next to the tray, and Glassbar's window sits in it. The window is a layered popup *owned by* `Shell_TrayWnd` and kept directly above it, not a child inside it: as a child, Explorer's taskbar thread could get stuck repainting around it and freeze the taskbar (no clicks, no redraw) for up to minutes. Position is re-checked every 100 ms in case Explorer re-lays out the taskbar, and the window is recreated if Explorer restarts. On the same check (and on window events) it hides itself whenever the taskbar can't be seen: a visible window above the taskbar fills its whole screen (click-through overlays, tool windows and cloaked UWP windows don't count), or the taskbar is auto-hidden. It draws nothing while hidden. *Exit* gives the space back.
+- **Docking**: the task-button strip (`MSTaskSwWClass`) is narrowed to leave a gap next to the tray, and Glassbar's window sits in it. The window is a layered popup *owned by* `Shell_TrayWnd` and kept directly above it, not a child inside it: as a child, Explorer's taskbar thread could get stuck repainting around it and freeze the taskbar (no clicks, no redraw) for up to minutes. Position is re-checked every 100 ms in case Explorer re-lays out the taskbar, and the window is recreated if Explorer restarts. On the same check (and on window events) it hides itself whenever the taskbar can't be seen: a visible window above the taskbar fills its whole screen (click-through overlays, tool windows and cloaked UWP windows don't count), or the taskbar is auto-hidden, or the foreground window fills the screen even though Explorer left the taskbar on top. Besides the 100 ms check it re-decides on focus, minimise / restore and window show / hide events (not on every move: a system-wide move hook also receives every cursor move and doubled Glassbar's CPU), Explorer's fullscreen notices (it registers as an appbar that reserves no space), Explorer restarts, display changes and resume from sleep. The decision itself is in `rust/src/sight.rs`, with unit tests; see [docs/TESTING.md](docs/TESTING.md). It draws nothing while hidden. Start / Search / Task View move the taskbar into a higher z-order band (6 instead of 1) that only signed uiAccess programs can use, so the meter can't be stacked above it then; instead the taskbar's look while Start is open (`start_look`) decides whether the meter shows through. Windows also drops the meter's owner link then; Glassbar keeps it stacked itself on every check. *Exit* gives the space back.
 - **Transparency and clicks**: per-pixel alpha with `UpdateLayeredWindow`. Every pixel is drawn with at least alpha 1, so the whole meter takes its own clicks (right-click menu, double-click for Task Manager).
 - **Taskbar style**: `SetWindowCompositionAttribute` accent policy, re-applied on window events and every `refresh_ms`. Going back to Explorer's own look is a `WM_DWMCOMPOSITIONCHANGED` to the taskbar, which makes it re-apply its accent without re-theming everything.
 - **Temperatures**: the CPU's comes from the ACPI thermal zones (`Thermal Zone Information` counters, which also say when Windows is slowing the CPU down for heat): no driver or admin rights. NVIDIA cards are read through the driver's `nvml.dll`, but only if the card was busy since the last read (asking a sleeping laptop GPU wakes it up). NVML is loaded the first time that happens and adds about 21 MB of memory from then on; on PCs without an NVIDIA card, or whose card is never busy, it is never loaded. AMD and Intel graphics have no public way to read their temperature; built-in graphics share the CPU's thermal zone.
@@ -107,6 +113,7 @@ Release builds are made by [GitHub Actions](.github/workflows/build.yml) from th
 ## Limitations
 
 - Windows 10. The graphs go on the main taskbar only and need it horizontal (they hide themselves on a vertical taskbar); transparency applies to every taskbar, including other screens.
+- While Start / Search / Task View is open, the graphs can only show *through* the taskbar (see `start_look`), never above it: Windows puts the taskbar in a z-order band reserved for signed uiAccess apps.
 - Relies on Explorer's internal taskbar window classes, so a future Windows update could break the docking.
 
 ## Licence

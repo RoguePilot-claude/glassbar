@@ -146,6 +146,13 @@ windows_targets::link!("advapi32.dll" "system" fn RegDeleteValueW(key: isize, na
 windows_targets::link!("advapi32.dll" "system" fn RegCloseKey(key: isize) -> i32);
 
 windows_targets::link!("dwmapi.dll" "system" fn DwmGetWindowAttribute(h: HWND, attr: u32, val: Ptr, size: u32) -> i32);
+#[repr(C)]
+pub struct APPBARDATA { pub cbSize: u32, pub hWnd: HWND, pub uCallbackMessage: u32, pub uEdge: u32, pub rc: RECT, pub lParam: isize }
+windows_targets::link!("shell32.dll" "system" fn SHAppBarMessage(msg: u32, data: *mut APPBARDATA) -> usize);
+windows_targets::link!("user32.dll" "system" fn SetWindowLongPtrW(h: HWND, i: i32, v: isize) -> isize);
+// undocumented (Windows 8+): z-order band; 1 = desktop, higher = Start / Search / immersive UI
+windows_targets::link!("user32.dll" "system" fn GetWindowBand(h: HWND, band: *mut u32) -> BOOL);
+windows_targets::link!("user32.dll" "system" fn RegisterWindowMessageW(name: *const u16) -> u32);
 windows_targets::link!("shell32.dll" "system" fn ShellExecuteW(h: HWND, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> HANDLE);
 
 windows_targets::link!("pdh.dll" "system" fn PdhOpenQueryW(src: *const u16, user: usize, q: *mut isize) -> u32);

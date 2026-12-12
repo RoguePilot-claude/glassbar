@@ -63,6 +63,13 @@ pub enum Style { Filled, Line, Bars }
 pub enum TextPos { Top, Center, Bottom }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Battery { Auto, On, Off }
+/// Taskbar look while Start / Search / Task View is open. Windows lifts the taskbar above the graphs
+/// then, so a solid taskbar hides them until Start closes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartLook { Normal, SeeThrough, Tint }
+impl StartLook {
+    pub fn key(self) -> &'static str { match self { StartLook::Normal => "normal", StartLook::SeeThrough => "see-through", StartLook::Tint => "tint" } }
+}
 
 pub struct Look {
     pub width: i32, pub pad_x: i32, pub pad_y: i32, pub gap: i32, pub offset_x: i32,
@@ -77,7 +84,7 @@ pub struct Look {
     pub gpu_colors: Vec<u32>, pub disk_colors: Vec<u32>, pub ram_color: u32,
     pub net_down: u32, pub net_up: u32, pub net_bits: bool, pub net_log: bool, pub net_min_scale: f64,
     pub net_exclude: Vec<String>,
-    pub tb_style: String, pub tb_color: u32, pub tb_normal_shell: bool, pub tb_normal_max: bool, pub tb_refresh_ms: u32,
+    pub tb_style: String, pub tb_color: u32, pub tb_start_look: StartLook, pub tb_normal_max: bool, pub tb_refresh_ms: u32,
     pub debug_log: bool,
     pub tooltip: bool, pub peak_markers: bool,
     pub temps_on: bool, pub temps_poll_s: u32, pub cpu_warn: f64, pub gpu_warn: f64, pub warn_throttle: bool, pub warn_color: u32,
@@ -144,7 +151,13 @@ impl Look {
             net_exclude: c.str("net.exclude", "").split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
             tb_style: c.str("taskbar.style", "normal").to_ascii_lowercase(),
             tb_color: c.color("taskbar.color", "#00000000"),
-            tb_normal_shell: c.bool("taskbar.normal_when_start_open", true),
+            // start_look replaces normal_when_start_open (still read when start_look is missing)
+            tb_start_look: match c.str("taskbar.start_look", "").to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
+                "normal" => StartLook::Normal,
+                "seethrough" | "clear" => StartLook::SeeThrough,
+                "tint" => StartLook::Tint,
+                _ => if c.bool("taskbar.normal_when_start_open", false) { StartLook::Normal } else { StartLook::SeeThrough },
+            },
             tb_normal_max: c.bool("taskbar.normal_when_maximized", true),
             tb_refresh_ms: c.int("taskbar.refresh_ms", 100, 20, 5000) as u32,
             debug_log: c.bool("debug.log", false),
@@ -172,7 +185,7 @@ pub const DEFAULT_INI: &str = r#"; Glassbar look & feel. Save this file and the 
 [taskbar]
 style                  = clear      ; normal (leave Windows' look) | clear | tint | blur | acrylic | opaque
 color                  = #00000000  ; #AARRGGBB tint for tint / blur / acrylic / opaque
-normal_when_start_open = true       ; normal taskbar while Start, Search or Task View is open
+start_look             = see-through ; while Start / Search / Task View is open: see-through | tint | normal (normal hides the graphs)
 normal_when_maximized  = true       ; normal taskbar while a maximised or fullscreen window is on that screen
 refresh_ms             = 100        ; how quickly to re-apply when Windows resets it
 

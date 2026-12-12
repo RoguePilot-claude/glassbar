@@ -3,6 +3,7 @@
 //! maximised / fullscreen on that taskbar's screen.
 use crate::ffi::*;
 use crate::{dbg_log, log};
+use crate::config::StartLook;
 use std::sync::atomic::Ordering::Relaxed;
 use core::ffi::c_void;
 
@@ -13,12 +14,17 @@ type SetWca = unsafe extern "system" fn(HWND, *mut WinCompAttrData) -> BOOL;
 pub struct Styler {
     set_wca: Option<SetWca>,
     pub ignore: HWND,          // our own meter window
+    /// Taskbar lifted above the meter's z-order band (Explorer does this whenever Start / Search
+    /// opens). Over a fullscreen app it is forced see-through so the meter, stuck just underneath,
+    /// shows through. 0 = none.
+    pub lifted: HWND,
+    full_monitors: Vec<HANDLE>,// monitors with a fullscreen (not just maximised) window
     bars: Vec<HWND>,
     applied: Vec<HWND>,        // taskbars currently wearing our style
     busy_monitors: Vec<HANDLE>,// monitors with a maximised / fullscreen window
     state: i32,                // accent state, -1 = normal (leave explorer alone)
     color: u32,                // ABGR
-    normal_for_shell: bool,
+    start_look: StartLook,
     normal_for_max: bool,
     shell_open: bool,
     scan_due: bool,
@@ -30,12 +36,12 @@ impl Styler {
         let f = unsafe { proc_address("user32.dll", b"SetWindowCompositionAttribute\0") };
         Styler {
             set_wca: if f == 0 { None } else { Some(unsafe { std::mem::transmute::<usize, SetWca>(f) }) },
-            ignore: 0, bars: Vec::new(), applied: Vec::new(), busy_monitors: Vec::new(),
-            state: -1, color: 0, normal_for_shell: true, normal_for_max: true, shell_open: false, scan_due: true, ticks: 0,
+            ignore: 0, lifted: 0, full_monitors: Vec::new(), bars: Vec::new(), applied: Vec::new(), busy_monitors: Vec::new(),
+            state: -1, color: 0, start_look: StartLook::Normal, normal_for_max: true, shell_open: false, scan_due: true, ticks: 0,
         }
     }
 
-    pub fn configure(&mut self, style: &str, argb: u32, normal_for_shell: bool, normal_for_max: bool) {
+    pub fn configure(&mut self, style: &str, argb: u32, start_look: StartLook, normal_for_max: bool) {
         let (mut a, r, g, b) = (argb >> 24, (argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
         let state = match style {
             "clear" => { a = 0; 2 }
@@ -48,7 +54,7 @@ impl Styler {
         let (r, g, b) = if style == "clear" { (0, 0, 0) } else { (r, g, b) };
         self.state = state;
         self.color = (a << 24) | (b << 16) | (g << 8) | r;
-        self.normal_for_shell = normal_for_shell;
+        self.start_look = start_look;
         self.normal_for_max = normal_for_max;
         for h in std::mem::take(&mut self.applied) { restore(h); } // start clean with the new style
         self.scan_due = true;
@@ -86,9 +92,10 @@ impl Styler {
     fn scan_maximized(&mut self) {
         self.scan_due = false;
         let before = std::mem::take(&mut self.busy_monitors);
+        let mut ctx = ScanCtx { ignore: self.ignore, busy: Vec::new(), full: Vec::new(), why: Vec::new() };
+        unsafe { EnumWindows(Some(enum_window), &mut ctx as *mut ScanCtx as isize) };
+        self.full_monitors = ctx.full;
         if self.normal_for_max {
-            let mut ctx = ScanCtx { ignore: self.ignore, busy: Vec::new(), why: Vec::new() };
-            unsafe { EnumWindows(Some(enum_window), &mut ctx as *mut ScanCtx as isize) };
             self.busy_monitors = ctx.busy;
             if log::on() && self.busy_monitors != before {
                 dbg_log!("  maximised/fullscreen screens {:X?} -> {:X?}", before, self.busy_monitors);
@@ -98,7 +105,8 @@ impl Styler {
     }
 
     pub fn apply(&mut self) {
-        if self.state < 0 && self.applied.is_empty() { return; }
+        let start_styled = self.shell_open && self.start_look != StartLook::Normal;
+        if self.state < 0 && self.applied.is_empty() && self.lifted == 0 && !start_styled { return; }
         log::APPLIES.fetch_add(1, Relaxed);
         self.ticks = self.ticks.wrapping_add(1);
         if self.scan_due || self.ticks % 10 == 0 { self.scan_maximized(); } // also catches maximise-button clicks within ~1s
@@ -107,16 +115,38 @@ impl Styler {
         let Some(set_wca) = self.set_wca else { return };
         let mut policy = AccentPolicy { state: self.state, flags: 2, color: self.color, animation: 0 };
         let mut data = WinCompAttrData { attrib: 19 /* WCA_ACCENT_POLICY */, data: &mut policy as *mut _ as *mut c_void, size: std::mem::size_of::<AccentPolicy>() as u32 };
+        // see-through even when the configured style is normal or opaque
+        let mut clear = AccentPolicy { state: 2, flags: 2, color: 0, animation: 0 };
+        let mut clear_data = WinCompAttrData { attrib: 19, data: &mut clear as *mut _ as *mut c_void, size: std::mem::size_of::<AccentPolicy>() as u32 };
+        let mut tint = AccentPolicy { state: 2, flags: 2, color: 0x8000_0000 /* ABGR: half-transparent black */, animation: 0 };
+        let mut tint_data = WinCompAttrData { attrib: 19, data: &mut tint as *mut _ as *mut c_void, size: std::mem::size_of::<AccentPolicy>() as u32 };
+        let see_through = self.state >= 0 && self.state != 1; // configured style already see-through
         for &b in &self.bars.clone() {
             let mon = unsafe { MonitorFromWindow(b, MONITOR_DEFAULTTONEAREST) };
-            let want = self.state >= 0 && !(self.normal_for_shell && self.shell_open) && !self.busy_monitors.contains(&mon);
-            if want {
-                let ok = unsafe { set_wca(b, &mut data) };
+            let main = Some(&b) == self.bars.first();
+            // Start open: Windows lifts the taskbar above the graphs. Decided as soon as Start opens (before
+            // Explorer lifts it), so there is no flash of another look.
+            let start = self.shell_open || b == self.lifted;
+            let (pick, why): (Option<*mut WinCompAttrData>, &str) = if start {
+                match self.start_look {
+                    // over a fullscreen app the graphs would vanish entirely: see-through anyway
+                    StartLook::Normal if main && self.full_monitors.contains(&mon) => (Some(&mut clear_data), "Start open over a fullscreen app"),
+                    StartLook::Normal => (None, ""),
+                    StartLook::SeeThrough => (Some(if see_through { &mut data } else { &mut clear_data }), "Start open, see-through"),
+                    StartLook::Tint => (Some(&mut tint_data), "Start open, dark tint"),
+                }
+            } else if self.state >= 0 && !self.busy_monitors.contains(&mon) {
+                (Some(&mut data), "")
+            } else {
+                (None, "")
+            };
+            if let Some(d) = pick {
+                let ok = unsafe { set_wca(b, d) };
                 if ok == 0 { dbg_log!("  SetWindowCompositionAttribute failed on taskbar 0x{b:X}"); }
                 if !self.applied.contains(&b) {
                     self.applied.push(b);
                     log::RESTYLES.fetch_add(1, Relaxed);
-                    dbg_log!("  taskbar 0x{b:X} -> see-through (state {})", self.state);
+                    dbg_log!("  taskbar 0x{b:X} -> styled (state {}{}{})", self.state, if why.is_empty() { "" } else { ", " }, why);
                 }
             } else if let Some(i) = self.applied.iter().position(|&h| h == b) {
                 self.applied.remove(i);
@@ -161,7 +191,7 @@ pub fn process_name(w: HWND) -> String {
     }
 }
 
-struct ScanCtx { ignore: HWND, busy: Vec<HANDLE>, why: Vec<String> }
+struct ScanCtx { ignore: HWND, busy: Vec<HANDLE>, full: Vec<HANDLE>, why: Vec<String> }
 
 unsafe extern "system" fn enum_window(w: HWND, l: isize) -> BOOL {
     let ctx = &mut *(l as *mut ScanCtx);
@@ -172,14 +202,15 @@ unsafe extern "system" fn enum_window(w: HWND, l: isize) -> BOOL {
     let c = class_name(w);
     if c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" { return 1; }
     let mon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
-    let mut busy = IsZoomed(w) != 0;
-    if !busy {
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, monitor: RECT::default(), work: RECT::default(), flags: 0 };
-        let mut r = RECT::default();
-        if GetMonitorInfoW(mon, &mut mi) != 0 && GetWindowRect(w, &mut r) != 0 {
-            busy = r.left <= mi.monitor.left && r.top <= mi.monitor.top && r.right >= mi.monitor.right && r.bottom >= mi.monitor.bottom;
-        }
+    let mut full = false;
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, monitor: RECT::default(), work: RECT::default(), flags: 0 };
+    let mut r = RECT::default();
+    if GetMonitorInfoW(mon, &mut mi) != 0 && GetWindowRect(w, &mut r) != 0 {
+        full = r.left <= mi.monitor.left && r.top <= mi.monitor.top && r.right >= mi.monitor.right && r.bottom >= mi.monitor.bottom
+            && GetWindowLongW(w, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) == 0; // not an overlay
     }
+    if full && !ctx.full.contains(&mon) { ctx.full.push(mon); }
+    let busy = full || IsZoomed(w) != 0;
     if busy && log::on() { ctx.why.push(format!("{} on screen 0x{mon:X}", log::describe(w))); }
     if busy && !ctx.busy.contains(&mon) { ctx.busy.push(mon); }
     1
