@@ -56,6 +56,7 @@ struct App {
     min: HWND,
     meter: HWND,
     placed: RECT,
+    covered: bool, // taskbar out of sight (fullscreen window, auto-hide): meter hidden with it
     ticks: u32,
     // hover tooltip
     tip: HWND,
@@ -84,7 +85,7 @@ impl App {
         let mut app = App {
             cfg_path, cfg_time: None, look, meters: Vec::new(), sampler,
             renderer: Renderer::new(), styler: Styler::new(),
-            taskbar: 0, bar: 0, min: 0, meter: 0, placed: RECT::default(), ticks: 0,
+            taskbar: 0, bar: 0, min: 0, meter: 0, placed: RECT::default(), covered: false, ticks: 0,
             tip: 0, tip_r: Renderer::new(), hover: None,
             thermal: None, temps_first: true, gpu_busy: Vec::new(), power: None, battery: None,
         };
@@ -240,7 +241,7 @@ impl App {
     }
 
     fn redraw(&mut self) {
-        if self.meter != 0 && self.placed.w() > 0 {
+        if self.meter != 0 && self.placed.w() > 0 && !self.covered { // nothing to draw while hidden
             self.renderer.render(self.meter, self.placed.w(), self.placed.h(), &self.look, &self.meters, self.battery);
         }
     }
@@ -469,6 +470,7 @@ impl App {
                 METER.set(self.meter);
                 self.styler.ignore = self.meter;
                 self.placed = RECT::default();
+                self.covered = false;
                 dbg_log!("meter window created {} in taskbar {}, task buttons {}", log::describe(self.meter), log::describe(tb), log::describe(self.min));
             }
 
@@ -494,11 +496,36 @@ impl App {
             }
             let x = r_min.left + task_w + self.look.offset_x; // screen coordinates
             let r = RECT { left: x, top: r_bar.top, right: x + want, bottom: r_bar.bottom };
-            // Stay directly above the taskbar. Explorer re-stacks it without its owned windows, which
-            // would leave us underneath: hidden by a solid taskbar and not getting clicks.
+            // Only show while the taskbar itself can be seen: hide under fullscreen videos, games and
+            // apps on its screen, and while an auto-hiding taskbar is tucked away.
+            if let Some((why, w)) = self.taskbar_out_of_sight(&r_tb) {
+                if !self.covered {
+                    self.covered = true;
+                    self.hide_tip();
+                    ShowWindow(self.meter, 0);
+                    if log::on() {
+                        let by = if w != 0 { format!(" by {}", log::describe(w)) } else { String::new() };
+                        dbg_log!("meter hidden: {why}{by}");
+                    }
+                }
+                return;
+            }
+            if self.covered {
+                self.covered = false;
+                self.placed = RECT::default(); // shown, placed and redrawn below
+                dbg_log!("taskbar visible again: meter shown");
+            }
+            // Stay directly above the taskbar, in the same band (topmost or not) as the taskbar.
+            // Explorer re-stacks it without its owned windows, which would leave us underneath:
+            // hidden by a solid taskbar and not getting clicks.
+            let tb_top = GetWindowLongW(self.taskbar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            if !tb_top && GetWindowLongW(self.meter, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 {
+                SetWindowPos(self.meter, -2 /* HWND_NOTOPMOST */, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE);
+                dbg_log!("taskbar is not always-on-top: meter no longer always-on-top");
+            }
             if !above(self.meter, self.taskbar) {
                 let prev = GetWindow(self.taskbar, 3 /* GW_HWNDPREV */);
-                let after = if prev == 0 || prev == self.meter { -1 /* HWND_TOPMOST */ } else { prev };
+                let after = if prev == 0 || prev == self.meter { if tb_top { -1 /* HWND_TOPMOST */ } else { 0 /* HWND_TOP */ } } else { prev };
                 SetWindowPos(self.meter, after, 0, 0, 0, 0, 0x1 | 0x2 | SWP_NOACTIVATE /* NOSIZE | NOMOVE */);
                 dbg_log!("meter was under the taskbar: raised");
             }
@@ -508,6 +535,28 @@ impl App {
                 self.placed = r;
                 self.redraw();
             }
+        }
+    }
+
+    /// Why the main taskbar can't be seen right now, if it can't (and the window hiding it).
+    fn taskbar_out_of_sight(&self, r_tb: &RECT) -> Option<(&'static str, HWND)> {
+        unsafe {
+            if IsWindowVisible(self.taskbar) == 0 { return Some(("taskbar hidden", 0)); }
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, monitor: RECT::default(), work: RECT::default(), flags: 0 };
+            if GetMonitorInfoW(MonitorFromWindow(self.taskbar, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 { return None; }
+            let m = mi.monitor;
+            // auto-hide: Explorer slides the taskbar off the screen, leaving a couple of pixels
+            let on_screen = r_tb.bottom.min(m.bottom) - r_tb.top.max(m.top);
+            if on_screen * 2 < r_tb.h() { return Some(("taskbar auto-hidden", 0)); }
+            // a fullscreen window stacked above the taskbar on its screen
+            let own = [self.meter, self.tip, HOST.get()];
+            let mut w = self.taskbar;
+            for _ in 0..5000 {
+                w = GetWindow(w, 3 /* GW_HWNDPREV */);
+                if w == 0 { break; }
+                if covers_screen(w, &m, &own) { return Some(("fullscreen window over the taskbar", w)); }
+            }
+            None
         }
     }
 
@@ -530,6 +579,19 @@ impl App {
         self.meter = 0;
         METER.set(0);
     }
+}
+
+/// A window that fills the whole screen `m` and can be seen: fullscreen videos, games, slide shows.
+/// Click-through and tool overlays (e.g. graphics-driver overlays), cloaked UWP windows and the
+/// desktop don't count.
+unsafe fn covers_screen(w: HWND, m: &RECT, own: &[HWND]) -> bool {
+    if own.contains(&w) || IsWindowVisible(w) == 0 || IsIconic(w) != 0 { return false; }
+    let mut r = RECT::default();
+    if GetWindowRect(w, &mut r) == 0 || r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom { return false; }
+    if GetWindowLongW(w, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 { return false; }
+    let mut cloaked = 0i32;
+    if DwmGetWindowAttribute(w, 14 /* DWMWA_CLOAKED */, &mut cloaked as *mut i32 as Ptr, 4) == 0 && cloaked != 0 { return false; }
+    !matches!(class_name(w).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
 /// Is `w` above `other` in z-order?
@@ -724,7 +786,8 @@ unsafe extern "system" fn meter_proc(h: HWND, msg: u32, w: usize, l: isize) -> i
 
 unsafe extern "system" fn win_event(_hook: HANDLE, ev: u32, h: HWND, _obj: i32, _child: i32, _thread: u32, _time: u32) {
     let t0 = Instant::now();
-    if with_app(|a| a.styler.on_event(ev, h)).is_none() { dbg_log!("event {} skipped (busy)", log::event_name(ev)); }
+    // restyle the taskbar, and hide / show the meter with it straight away (else within 100 ms)
+    if with_app(|a| { a.styler.on_event(ev, h); a.ensure_docked(); }).is_none() { dbg_log!("event {} skipped (busy)", log::event_name(ev)); }
     slow_check(t0, "window event");
 }
 
