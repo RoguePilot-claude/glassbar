@@ -87,6 +87,12 @@ If something goes wrong, note the time and look at the lines just before it. The
 - **Graphs missing after Explorer restarts**: they come back within a fraction of a second; if not, *Exit* and start Glassbar again.
 - **A network adapter is counted twice** (VPN, virtual machines): add part of its name to `[net] exclude`.
 
+## macOS (experimental)
+
+From 1.4.0 each release also has `Glassbar-mac.zip`: a universal app for Apple Silicon and Intel Macs, macOS 11 or later. On a Mac the graphs sit in the **menu bar** (there is no taskbar look to change). Click them for live numbers, *Settings…*, *Show Log* and *Quit*. Settings are in `~/Library/Application Support/Glassbar/Glassbar.ini` (same keys as on Windows; `[taskbar]` doesn't apply) and the log is `~/Library/Logs/Glassbar.log`.
+
+The app isn't notarised by Apple, so macOS blocks the first launch: on macOS 15 or later use System Settings > Privacy & Security > *Open Anyway*; on older versions right-click the app > *Open*. Not in the Mac build yet: hover details, peak dots, temperature warnings, battery, start at login. Testers: see [docs/TESTING-MAC.md](docs/TESTING-MAC.md).
+
 ## Build
 
 Needs the Rust toolchain ([rustup](https://rustup.rs)). The GNU toolchain is enough; Visual Studio is not required.

@@ -4,3 +4,4 @@ rust/target/
 *.bak
 # your own settings (a default one is written on first run)
 /Glassbar.ini
+tools/win11probe-*.txt
