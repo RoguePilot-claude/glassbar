@@ -412,10 +412,13 @@ impl App {
             parts.push(format!("{} {}{warn}", m.id.to_uppercase(), vals.join(" ")));
         }
         if let Some(p) = self.battery_shown() { parts.push(format!("BAT {}%{}", p.percent.round(), if p.charging { "+" } else { "" })); }
-        println!("{}  {}", &log::stamp()[11..19], parts.join("  |  "));
+        let mut text = format!("{}  {}\n", &log::stamp()[11..19], parts.join("  |  "));
         if self.ticks == 1 || self.ticks % 10 == 0 {
-            for i in 0..self.meters.len() { for (line, _) in self.tip_lines(Some(i)) { println!("          {line}"); } }
+            for i in 0..self.meters.len() { for (line, _) in self.tip_lines(Some(i)) { text += &format!("          {line}\n"); } }
         }
+        // the reader went away (e.g. `glassbar --print | head`): stop quietly instead of panicking
+        let mut out = std::io::stdout().lock();
+        if out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_err() { std::process::exit(0); }
     }
 
     // ---- tooltip text (same wording as Windows)
