@@ -1,6 +1,7 @@
 //! Glassbar - CPU / GPU / disk / network history graphs.
 //! Windows: docked inside the taskbar, plus taskbar transparency (win.rs).
 //! macOS: drawn as a menu bar item (mac/).
+//! Linux: measured here, drawn in the GNOME panel by an extension (linux/ and ../linux/gnome-extension).
 //! Look: Glassbar.ini.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -17,8 +18,10 @@ mod config;
 #[cfg(windows)] mod win;
 
 #[cfg(target_os = "macos")] mod mac;
+#[cfg(target_os = "linux")] mod linux;
 
 fn main() {
     #[cfg(windows)] win::main();
     #[cfg(target_os = "macos")] mac::main();
+    #[cfg(target_os = "linux")] linux::main();
 }

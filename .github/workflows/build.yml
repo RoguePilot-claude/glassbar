@@ -1,8 +1,9 @@
 name: Build
 
-# Builds Glassbar.exe from the source in this repository with the MSVC toolchain, and
-# Glassbar-mac.zip (a universal Glassbar.app) on a macOS runner.
-# Pushing a tag like v1.2.0 also attaches both (and their SHA-256) to that release,
+# Builds Glassbar.exe from the source in this repository with the MSVC toolchain,
+# Glassbar-mac.zip (a universal Glassbar.app) on a macOS runner, and
+# Glassbar-linux-x86_64.tar.gz (program + GNOME extension) on Ubuntu.
+# Pushing a tag like v1.2.0 also attaches all three (and their SHA-256) to that release,
 # so every released exe can be traced to the exact commit it was built from.
 
 on:
@@ -123,3 +124,63 @@ jobs:
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Glassbar ${TAG#v}" --notes "Built by GitHub Actions from ${GITHUB_SHA}." || gh release view "$TAG" >/dev/null  # the other job may have just made it
           gh release upload "$TAG" Glassbar-mac.zip Glassbar-mac.zip.sha256 --clobber
+
+  build-linux:
+    # 22.04: an old enough glibc (2.35) that the binary also runs on older distributions
+    runs-on: ubuntu-22.04
+    env:
+      PKG: Glassbar-linux-x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --release --locked
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked
+
+      - name: Check the extension's syntax
+        run: |
+          cp linux/gnome-extension/extension.js "$RUNNER_TEMP/extension.mjs"
+          node --check "$RUNNER_TEMP/extension.mjs"
+          python3 -m json.tool linux/gnome-extension/metadata.json >/dev/null
+
+      - name: Package and hash
+        run: |
+          mkdir -p "$PKG"
+          cp rust/target/release/Glassbar "$PKG/glassbar"
+          cp -r linux/gnome-extension linux/install.sh LICENSE "$PKG/"
+          cp docs/LINUX.md "$PKG/README.md"
+          chmod +x "$PKG/glassbar" "$PKG/install.sh"
+          echo "Needs: $(objdump -T "$PKG/glassbar" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+          ldd "$PKG/glassbar"
+          tar -czf "$PKG.tar.gz" "$PKG"
+          sha256sum "$PKG.tar.gz" > "$PKG.tar.gz.sha256"
+          hash=$(cut -d' ' -f1 "$PKG.tar.gz.sha256")
+          size=$(stat -c %s "$PKG.tar.gz")
+          echo "SHA-256: $hash  ($size bytes)"
+          printf '### %s.tar.gz\n\nSHA-256: `%s`  (%s bytes)\n' "$PKG" "$hash" "$size" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Glassbar-linux-${{ github.sha }}
+          path: |
+            ${{ env.PKG }}.tar.gz
+            ${{ env.PKG }}.tar.gz.sha256
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Glassbar ${TAG#v}" --notes "Built by GitHub Actions from ${GITHUB_SHA}." || gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" "$PKG.tar.gz" "$PKG.tar.gz.sha256" --clobber

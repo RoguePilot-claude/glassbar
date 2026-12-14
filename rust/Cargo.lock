@@ -38,6 +38,7 @@ name = "glassbar"
 version = "1.4.0"
 dependencies = [
  "embed-manifest",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

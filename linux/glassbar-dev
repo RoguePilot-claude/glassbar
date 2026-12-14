@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Glassbar for Linux: build, install and watch it. Run `glassbar-dev` with no arguments for help.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+UUID="glassbar@roguepilot.github.io"
+EXT_SRC="$REPO/linux/gnome-extension"
+EXT_DST="$HOME/.local/share/gnome-shell/extensions/$UUID"
+BIN_DST="$HOME/.local/bin/glassbar"
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/glassbar/Glassbar.ini"
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/glassbar/Glassbar.log"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+say() { printf '\033[1;36m%s\033[0m\n' "$*"; }
+
+build() {
+    say "Building (2 cores)..."
+    cd "$REPO/rust"
+    nice taskset -c 0,1 cargo build --release -j2
+}
+
+install_all() {
+    build
+    mkdir -p "$(dirname "$BIN_DST")" "$EXT_DST"
+    # install to a temp name and rename: the running helper keeps its old file open
+    install -m755 "$REPO/rust/target/release/Glassbar" "$BIN_DST.new" && mv -f "$BIN_DST.new" "$BIN_DST"
+    local ext_changed=0
+    if ! diff -rq "$EXT_SRC" "$EXT_DST" >/dev/null 2>&1; then ext_changed=1; fi
+    cp -r "$EXT_SRC/." "$EXT_DST/"
+    say "Installed $BIN_DST ($("$BIN_DST" --version)) and the extension in $EXT_DST"
+    if pgrep -x glassbar >/dev/null; then
+        pkill -x glassbar || true
+        say "Stopped the running helper: the panel starts the new one within a few seconds."
+    fi
+    if [ "$ext_changed" = 1 ]; then
+        say "The extension's files changed: GNOME Shell only loads them when it starts."
+        if [ "${XDG_SESSION_TYPE:-}" = x11 ]; then
+            echo "  Restart the shell: Alt+F2, type r, Enter (windows stay open)."
+        else
+            echo "  On Wayland: log out and back in."
+        fi
+    fi
+}
+
+status() {
+    local ext dbg
+    ext="$(gnome-extensions info "$UUID" 2>/dev/null | grep -E 'Enabled|State' | xargs || true)"
+    echo "extension:  ${ext:-not known to GNOME Shell yet (restart the shell after the first install)}"
+    echo "helper:     $(pgrep -ax glassbar || echo 'not running')"
+    echo "binary:     $BIN_DST $([ -x "$BIN_DST" ] && "$BIN_DST" --version || echo '(missing)')"
+    echo "settings:   $CFG"
+    echo "debug log:  $LOG $([ -f "$LOG" ] && echo "($(wc -l <"$LOG") lines)" || echo '(not written yet)')"
+    dbg="$(grep -iE '^\s*log\s*=' "$CFG" 2>/dev/null | head -1 | sed 's/;.*//' | xargs || true)"
+    echo "debug:      ${dbg:-no settings file yet}"
+}
+
+logs() {
+    say "Following the Glassbar log and gnome-shell's journal lines about Glassbar (Ctrl+C to stop)."
+    echo "  [log] = $LOG (helper + panel lines while the debug log is on)"
+    echo "  [journal] = gnome-shell: extension messages, errors and helper crashes"
+    mkdir -p "$(dirname "$LOG")"; touch "$LOG"
+    trap 'kill 0' INT TERM EXIT
+    tail -n 30 -F "$LOG" 2>/dev/null | sed -u 's/^/[log]     /' &
+    journalctl --user -f -n 30 -o short-precise _COMM=gnome-shell 2>/dev/null \
+        | grep --line-buffered -iE 'glassbar|JS ERROR.*glassbar|panicked' | sed -u 's/^/[journal] /' &
+    wait
+}
+
+set_debug() {
+    [ -f "$CFG" ] || { echo "No settings yet ($CFG): start Glassbar once first."; exit 1; }
+    local v=false; [ "$1" = on ] && v=true
+    if grep -qiE '^\s*log\s*=' "$CFG"; then
+        sed -i -E "s/^(\s*log\s*=\s*)(true|false)/\1$v/I" "$CFG"
+    else
+        printf '\n[debug]\nlog = %s\n' "$v" >>"$CFG"
+    fi
+    say "Debug log $1 (the running helper picks it up within a second)."
+}
+
+case "${1:-help}" in
+    build)    build ;;
+    install)  install_all ;;
+    enable)   gnome-extensions enable "$UUID" && say "Enabled." ;;
+    disable)  gnome-extensions disable "$UUID" && say "Disabled (the helper stops with it)." ;;
+    restart)  pkill -x glassbar && say "Helper stopped: the panel restarts it within a few seconds." || echo "Helper was not running." ;;
+    print)    exec "$BIN_DST" --print ;;
+    status)   status ;;
+    logs)     logs ;;
+    debug)    set_debug "${2:-on}" ;;
+    edit)     xdg-open "$CFG" ;;
+    test)     cd "$REPO/rust" && nice taskset -c 0,1 cargo test --release -j2 ;;
+    nested)
+        say "Starting a separate GNOME Shell in a window (your real panel is untouched). Close the window to stop."
+        echo "  Inside it, Glassbar is enabled like in your session; its logs print here."
+        exec dbus-run-session -- gnome-shell --nested --wayland ;;
+    *)
+        cat <<EOF
+glassbar-dev: build, install and watch Glassbar for Linux
+
+  glassbar-dev install    build, then install the helper (~/.local/bin/glassbar) and the
+                          GNOME extension; restarts the running helper
+  glassbar-dev enable     turn the extension on (first time: restart GNOME Shell first)
+  glassbar-dev disable    turn it off
+  glassbar-dev status     what is installed / running, and where the files are
+  glassbar-dev logs       follow the debug log + gnome-shell's journal lines about Glassbar
+  glassbar-dev debug on   turn the debug log on (off: glassbar-dev debug off)
+  glassbar-dev print      show the measurements in this terminal (no panel needed)
+  glassbar-dev restart    restart only the measuring helper
+  glassbar-dev edit       open the settings file
+  glassbar-dev test       run the unit tests
+  glassbar-dev nested     try it in a separate nested GNOME Shell window
+  glassbar-dev build      just build
+EOF
+        ;;
+esac

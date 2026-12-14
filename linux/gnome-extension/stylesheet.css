@@ -1,0 +1,22 @@
+/* Glassbar: keep the panel button tight and without the hover highlight; the graphs are the button. */
+.glassbar-button {
+  -natural-hpadding: 2px;
+  -minimum-hpadding: 2px;
+  padding: 0 2px;
+}
+.glassbar-button:hover,
+.glassbar-button:active,
+.glassbar-button:checked,
+.glassbar-button:focus {
+  background-color: transparent;
+  box-shadow: none;
+}
+.glassbar-tip {
+  background-color: rgba(28, 28, 28, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.38);
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+.glassbar-tip-line {
+  font-feature-settings: "tnum";
+}

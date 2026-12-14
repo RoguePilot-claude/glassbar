@@ -1,0 +1,8 @@
+{
+  "uuid": "glassbar@roguepilot.github.io",
+  "name": "Glassbar",
+  "description": "CPU / GPU / drive / network history graphs in the panel. Needs the glassbar program (Rust) that does the measuring.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://github.com/RoguePilot-claude/glassbar",
+  "version-name": "1.3.1"
+}

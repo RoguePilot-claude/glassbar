@@ -93,6 +93,10 @@ From 1.4.0 each release also has `Glassbar-mac.zip`: a universal app for Apple S
 
 The app isn't notarised by Apple, so macOS blocks the first launch: on macOS 15 or later use System Settings > Privacy & Security > *Open Anyway*; on older versions right-click the app > *Open*. Not in the Mac build yet: hover details, peak dots, temperature warnings, battery, start at login. Testers: see [docs/TESTING-MAC.md](docs/TESTING-MAC.md).
 
+## Linux (GNOME)
+
+From 1.4.0 each release also has `Glassbar-linux-x86_64.tar.gz` for GNOME Shell 45 or later (Debian 13, Ubuntu 24.04, Fedora 39 and later). So far tested on GNOME 48 on X11 with Dash to Panel; Wayland and HiDPI scaling are untested. The graphs sit in the **panel**: the top bar, or the taskbar if you use Dash to Panel. A small GNOME extension draws them; the `glassbar` program does the measuring. Unpack the archive and run `./install.sh` (no root needed), restart GNOME Shell (X11: Alt+F2, `r`; Wayland: log out and in), then `gnome-extensions enable glassbar@roguepilot.github.io`. Hover details, peak dots, temperature warnings, battery, right-click menu and double-click for System Monitor all work; the taskbar transparency part doesn't apply (Dash to Panel and Blur my Shell already do that). Settings are in `~/.config/glassbar/Glassbar.ini` (same keys, plus `[panel]`; `[taskbar]` doesn't apply) and the debug log is `~/.local/state/glassbar/Glassbar.log`. Details and how it works: [docs/LINUX.md](docs/LINUX.md).
+
 ## Build
 
 Needs the Rust toolchain ([rustup](https://rustup.rs)). The GNU toolchain is enough; Visual Studio is not required.
