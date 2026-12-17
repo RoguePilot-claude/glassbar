@@ -3,7 +3,7 @@
 
 use crate::config::{self, Ini, Look, DEFAULT_INI};
 use crate::ffi::*;
-use crate::{dbg_log, log, sight};
+use crate::{dbg_log, log, sight, theme};
 use crate::render::{layout, BatteryView, Meter, Renderer};
 use crate::sampler::Sampler;
 use std::cell::{Cell, RefCell};
@@ -43,6 +43,9 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 struct App {
     cfg_path: PathBuf,
     cfg_time: Option<SystemTime>,
+    theme_name: Option<String>,
+    theme_path: Option<PathBuf>,
+    theme_time: Option<SystemTime>,
     look: Look,
     meters: Vec<Meter>,
     sampler: Sampler,
@@ -78,11 +81,12 @@ impl App {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
         let cfg_path = dir.join("Glassbar.ini");
         log::set_path(dir.join("Glassbar.log"));
-        if !cfg_path.exists() { let _ = std::fs::write(&cfg_path, DEFAULT_INI); }
+        // themes folder + bundled themes; a Glassbar.ini from before themes has its colours moved out (once, with a backup)
+        for done in theme::prepare(&cfg_path, DEFAULT_INI) { log::write(&done); }
         let look = Look::from(&Ini::parse(""));
         let sampler = Sampler::new(&[], false, &[]);
         let mut app = App {
-            cfg_path, cfg_time: None, look, meters: Vec::new(), sampler,
+            cfg_path, cfg_time: None, theme_name: None, theme_path: None, theme_time: None, look, meters: Vec::new(), sampler,
             renderer: Renderer::new(), styler: Styler::new(),
             taskbar: 0, bar: 0, min: 0, meter: 0, placed: RECT::default(), tb_band: 0, owner_lost: false, covered: false, ticks: 0,
             tip: 0, tip_r: Renderer::new(), hover: None,
@@ -110,7 +114,14 @@ impl App {
     fn load_config(&mut self) {
         let Ok(text) = std::fs::read_to_string(&self.cfg_path) else { return }; // mid-save: retry next tick
         self.cfg_time = std::fs::metadata(&self.cfg_path).and_then(|m| m.modified()).ok();
-        self.look = Look::from(&Ini::parse(&text));
+        // Glassbar.ini, then its theme on top. No DEFAULT_INI underneath: missing keys get Look's own
+        // defaults (DEFAULT_INI says taskbar.style = clear, Look says normal).
+        let t = theme::active(&self.cfg_path, &Ini::parse(&text));
+        if t.missing { dbg_log!("theme {:?} not found, using Glassbar.ini's colours", t.name); }
+        self.look = Look::from(&Ini::parse(&theme::effective("", &text, &t)));
+        self.theme_name = t.name;
+        self.theme_path = t.path;
+        self.theme_time = t.mtime;
         self.rebuild_meters();
         self.renderer.set_font(&self.look.font, self.look.font_size, self.look.bold);
         self.tip_r.set_font(&self.look.font, self.look.font_size + 1.5, false);
@@ -436,7 +447,8 @@ impl App {
         self.ticks = self.ticks.wrapping_add(1);
         if self.ticks % 10 == 0 {
             let t = std::fs::metadata(&self.cfg_path).and_then(|m| m.modified()).ok();
-            if t.is_some() && t != self.cfg_time { self.load_config(); }
+            let tt = self.theme_path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+            if (t.is_some() && t != self.cfg_time) || tt != self.theme_time { self.load_config(); }
         }
         if self.ticks % 600 == 0 && log::on() {
             dbg_log!("last minute: {}", log::take_counters());
@@ -688,17 +700,32 @@ fn rate(bytes_per_sec: f64, bits: bool) -> String {
 
 // ---- menu (shown from the hidden host window, outside any APP borrow: TrackPopupMenu is modal)
 
+const THEME_ID0: usize = 100; // menu ids of the themes in Theme >
+const THEME_IDS: usize = 100; // the most themes listed
+
 fn show_menu(x: i32, y: i32) {
     let host = HOST.get();
     let auto = is_autostart();
     let start_look = with_app(|a| a.look.tb_start_look).unwrap_or(StartLook::Normal);
+    let (themes, current) = with_app(|a| (theme::list(&a.cfg_path), a.theme_name.clone())).unwrap_or_default();
+    let themes: Vec<String> = themes.into_iter().take(THEME_IDS).collect();
     let cmd = unsafe {
         let m = CreatePopupMenu();
         let sub = CreatePopupMenu();
+        let tsub = CreatePopupMenu();
+        for (i, name) in themes.iter().enumerate() {
+            let on = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(name));
+            AppendMenuW(tsub, MF_STRING | if on { MF_CHECKED } else { 0 }, THEME_ID0 + i, wide(name).as_ptr());
+        }
+        if !themes.is_empty() { AppendMenuW(tsub, MF_SEPARATOR, 0, null()); }
+        AppendMenuW(tsub, MF_STRING, 20, wide("Save current look as a new theme").as_ptr());
+        AppendMenuW(tsub, MF_STRING | if current.is_some() { 0 } else { 1 /* MF_GRAYED */ }, 21, wide("Edit this theme").as_ptr());
+        AppendMenuW(tsub, MF_STRING, 22, wide("Open themes folder").as_ptr());
         for (id, look, text) in [(10, StartLook::SeeThrough, "See-through (graphs stay visible)"), (11, StartLook::Tint, "Dark tint (graphs dimmed)"), (12, StartLook::Normal, "Windows look (graphs hidden)")] {
             AppendMenuW(sub, MF_STRING | if look == start_look { MF_CHECKED } else { 0 }, id, wide(text).as_ptr());
         }
-        AppendMenuW(m, MF_STRING, 1, wide("Edit look (Glassbar.ini)").as_ptr());
+        AppendMenuW(m, 0x10 /* MF_POPUP */, tsub as usize, wide("Theme").as_ptr());
+        AppendMenuW(m, MF_STRING, 1, wide("Edit settings (Glassbar.ini)").as_ptr());
         AppendMenuW(m, MF_STRING, 2, wide("Reload config").as_ptr());
         AppendMenuW(m, MF_STRING | if auto { MF_CHECKED } else { 0 }, 3, wide("Start with Windows").as_ptr());
         AppendMenuW(m, 0x10 /* MF_POPUP */, sub as usize, wide("Taskbar while Start is open").as_ptr());
@@ -714,7 +741,7 @@ fn show_menu(x: i32, y: i32) {
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, 0, host, null());
         dbg_log!("menu closed (choice {cmd})");
         PostMessageW(host, WM_NULL, 0, 0);
-        DestroyMenu(m); // destroys the submenu with it
+        DestroyMenu(m); // destroys the submenus with it
         cmd
     };
     match cmd {
@@ -733,6 +760,35 @@ fn show_menu(x: i32, y: i32) {
             let look = [StartLook::SeeThrough, StartLook::Tint, StartLook::Normal][cmd as usize - 10];
             with_app(|a| {
                 set_ini_value(&a.cfg_path, "taskbar", "start_look", look.key());
+                a.load_config();
+            });
+        }
+        20 => {
+            with_app(|a| {
+                // the look as it is now (Glassbar.ini + theme), saved as my-theme-N and switched to
+                let text = std::fs::read_to_string(&a.cfg_path).unwrap_or_default();
+                let t = theme::active(&a.cfg_path, &Ini::parse(&text));
+                match theme::save_new(&a.cfg_path, &Ini::parse(&theme::effective("", &text, &t))) {
+                    Ok(name) => {
+                        dbg_log!("saved the current look as theme {name}");
+                        set_ini_value(&a.cfg_path, "theme", "name", &name);
+                        a.load_config();
+                    }
+                    Err(e) => dbg_log!("saving a theme failed: {e}"),
+                }
+            });
+        }
+        21 => if let Some(p) = with_app(|a| a.theme_path.clone()).flatten() {
+            shell_open("notepad.exe", &format!("\"{}\"", p.display()));
+        },
+        22 => if let Some(d) = with_app(|a| theme::dir(&a.cfg_path)) {
+            let _ = std::fs::create_dir_all(&d);
+            shell_open("explorer.exe", &format!("\"{}\"", d.display()));
+        },
+        c if (THEME_ID0..THEME_ID0 + themes.len()).contains(&(c as usize)) => {
+            let name = &themes[c as usize - THEME_ID0];
+            with_app(|a| {
+                set_ini_value(&a.cfg_path, "theme", "name", name);
                 a.load_config();
             });
         }

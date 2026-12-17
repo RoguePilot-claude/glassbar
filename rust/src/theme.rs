@@ -9,7 +9,7 @@
 //! same keys in Glassbar.ini; keys it leaves out come from Glassbar.ini, then from the defaults.
 //! Shared by every platform: each one calls `prepare` once at start-up and `active` + `effective`
 //! whenever it (re)loads its settings.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux is wired up so far
+#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))] // Linux and Windows are wired up so far
 
 use crate::config::Ini;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ pub const CLASSIC: &str = "classic";
 /// Themes that come with Glassbar, written to the themes folder when missing (never over a file that's there).
 pub const BUNDLED: &[(&str, &str)] = &[
     ("aurora-australis", include_str!("../../themes/aurora-australis.ini")),
+    ("neon-dusk", include_str!("../../themes/neon-dusk.ini")),
 ];
 
 pub fn is_key(section: &str, key: &str) -> bool {
