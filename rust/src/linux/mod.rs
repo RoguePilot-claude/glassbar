@@ -8,7 +8,8 @@
 //!   {"k":"tick", "v":[[newest value per series] per meter], "text":[[[text,colour],..] per meter],
 //!    "warn":[label or null per meter], "bat":{p,ch}|null, "tips":[[[line,colour],..] per meter], "bat_tip":[..]}
 //!     every sample
-//! Commands from the extension (one per line): reload | debug on | debug off | elog <text> | quit
+//!   {"k":"note", "text":"..."}   something to tell the user (a notification)
+//! Commands from the extension (one per line): reload | debug on | debug off | elog <text> | theme <name> | savetheme | quit
 pub mod gpu;
 pub mod json;
 pub mod log;
@@ -17,6 +18,7 @@ pub mod sampler;
 pub mod thermal;
 
 use crate::config::{Battery, Ini, Look, Style, TextPos};
+use crate::theme;
 use crate::ldbg;
 use json::Json;
 use meter::Meter;
@@ -53,6 +55,8 @@ struct App {
     mode: Mode,
     cfg_path: PathBuf,
     cfg_time: Option<SystemTime>,
+    theme: theme::Active,
+    effective: String, // defaults + Glassbar.ini + theme, as loaded
     look: Look,
     extra: Extra,
     meters: Vec<Meter>,
@@ -94,7 +98,9 @@ pub fn main() {
         Some("--print") => Mode::Print,
         Some("--version") | Some("-V") => { println!("glassbar {}", env!("CARGO_PKG_VERSION")); return; }
         Some("--paths") => {
-            println!("settings:  {}\ndebug log: {}", config_dir().join("Glassbar.ini").display(), state_dir().join("Glassbar.log").display());
+            let cfg = config_dir().join("Glassbar.ini");
+            println!("settings:  {}\nthemes:    {} ({})\ndebug log: {}", cfg.display(), theme::dir(&cfg).display(),
+                theme::list(&cfg).join(", "), state_dir().join("Glassbar.log").display());
             return;
         }
         _ => { print!("{HELP}"); return; }
@@ -138,23 +144,27 @@ impl App {
         let _ = std::fs::create_dir_all(state_dir());
         log::set_path(state_dir().join("Glassbar.log"));
         let cfg_path = dir.join("Glassbar.ini");
-        if !cfg_path.exists() { let _ = std::fs::write(&cfg_path, DEFAULT_INI_LINUX); }
+        let prepared = theme::prepare(&cfg_path, DEFAULT_INI_LINUX); // logged once the log is set up
         let look = Look::from(&Ini::parse(DEFAULT_INI_LINUX));
         let extra = Extra::from(&Ini::parse(DEFAULT_INI_LINUX));
         let sampler = Sampler::new(&[], false, &[], &[], false);
         let mut app = App {
-            mode, cfg_path, cfg_time: None, look, extra, meters: Vec::new(), sampler, thermal: None,
+            mode, cfg_path, cfg_time: None, theme: theme::active(Path::new(""), &Ini::parse("")), effective: String::new(), look, extra, meters: Vec::new(), sampler, thermal: None,
             temps_due: Instant::now(), power: None, started: Instant::now(), ticks: 0, send_setup: true, sampler_key: String::new(),
         };
         app.load_config();
+        for did in prepared { log::write(&did); }
         app
     }
 
     fn load_config(&mut self) {
         let Ok(text) = std::fs::read_to_string(&self.cfg_path) else { return }; // mid-save: retry next tick
         self.cfg_time = std::fs::metadata(&self.cfg_path).and_then(|m| m.modified()).ok();
-        // missing keys fall back to the Linux defaults (fonts etc.), not the Windows ones
-        let ini = Ini::parse(&format!("{DEFAULT_INI_LINUX}\n{text}"));
+        // missing keys fall back to the Linux defaults (fonts etc.), not the Windows ones; the theme wins
+        self.theme = theme::active(&self.cfg_path, &Ini::parse(&text));
+        if self.theme.missing { log::write(&format!("theme {:?} not found at {:?}: using the colours in Glassbar.ini", self.theme.name, self.theme.path)); }
+        self.effective = theme::effective(DEFAULT_INI_LINUX, &text, &self.theme);
+        let ini = Ini::parse(&self.effective);
         self.look = Look::from(&ini);
         self.extra = Extra::from(&ini);
         let l = &self.look;
@@ -220,7 +230,8 @@ impl App {
         self.ticks += 1;
         let t0 = Instant::now();
         let mtime = std::fs::metadata(&self.cfg_path).and_then(|m| m.modified()).ok();
-        if mtime.is_some() && mtime != self.cfg_time { self.load_config(); }
+        let theme_mtime = self.theme.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        if (mtime.is_some() && mtime != self.cfg_time) || theme_mtime != self.theme.mtime { self.load_config(); }
 
         self.sampler.sample();
         if self.sampler.take_layout_changed() {
@@ -327,6 +338,21 @@ impl App {
                 self.load_config();
             }
             "elog" => { if log::on() { log::write(&format!("[panel] {rest}")); } }
+            "theme" => {
+                let name = rest.trim();
+                log::write(&format!("theme {name:?} picked in the menu"));
+                set_ini_value(&self.cfg_path, "theme", "name", if name.is_empty() { "none" } else { name });
+                self.load_config();
+            }
+            "savetheme" => match theme::save_new(&self.cfg_path, &Ini::parse(&self.effective)) {
+                Ok(name) => {
+                    log::write(&format!("current look saved as theme {name}"));
+                    set_ini_value(&self.cfg_path, "theme", "name", &name);
+                    self.load_config();
+                    self.note(&format!("Saved the current look as the theme \"{name}\". Rename the file in the themes folder to rename it."));
+                }
+                Err(e) => self.note(&format!("Could not save the theme: {e}")),
+            },
             "" => {}
             _ => log::write(&format!("unknown command from the panel: {cmd:?}")),
         }
@@ -335,13 +361,24 @@ impl App {
 
     // ---- output
 
+    fn note(&self, text: &str) {
+        if self.mode != Mode::Feed { return; }
+        let mut j = Json::new();
+        j.obj().kv_str("k", "note").kv_str("text", text).end_obj();
+        emit(&j.0);
+    }
+
     fn setup_json(&self) -> String {
         let l = &self.look;
         let mut j = Json::new();
         j.obj().kv_str("k", "setup").kv_str("version", env!("CARGO_PKG_VERSION"))
             .kv_str("cfg", &self.cfg_path.to_string_lossy())
             .kv_str("log", &log::path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
-            .kv_bool("debug", log::on());
+            .kv_bool("debug", log::on())
+            .kv_str("theme", self.theme.name.as_deref().unwrap_or(""))
+            .kv_bool("theme_missing", self.theme.missing)
+            .kv_str("theme_file", &self.theme.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
+            .kv_str("themes_dir", &theme::dir(&self.cfg_path).to_string_lossy());
         j.key("look").obj()
             .kv_int("width", l.width as i64).kv_int("pad_x", l.pad_x as i64).kv_int("pad_y", l.pad_y as i64)
             .kv_int("gap", l.gap as i64).kv_int("offset_x", l.offset_x as i64)
@@ -360,6 +397,7 @@ impl App {
             .kv_num("battery_low", l.battery_low).kv_int("battery_charging", l.battery_charging as i64)
             .kv_int("battery_low_color", l.battery_low_color as i64)
             .kv_int("sample_ms", l.sample_ms as i64)
+            .kv_str("tb_style", &l.tb_style).kv_int("tb_color", l.tb_color as i64).kv_bool("tb_normal_max", l.tb_normal_max)
             .kv_str("panel_box", &self.extra.panel_box).kv_int("panel_index", self.extra.panel_index as i64)
             .end_obj();
         j.key("meters").arr();
@@ -585,6 +623,11 @@ pub const DEFAULT_INI_LINUX: &str = r#"; Glassbar for Linux. Save this file and 
 [panel]
 position = right     ; which part of the top bar / Dash to Panel: left | center | right
 index    = 0         ; place within that part: 0 = first (leftmost), -1 = last
+
+[taskbar]
+style                 = normal     ; the panel behind the graphs (Dash to Panel, or the top bar): normal (leave it alone) | clear | tint | blur | opaque
+color                 = #00000000  ; #AARRGGBB for tint / blur / opaque (AA = how solid)
+normal_when_maximized = true       ; Dash to Panel: solid again while a window is maximised
 
 [layout]
 width      = 440        ; total width in pixels (max 600)

@@ -1,7 +1,8 @@
 // Glassbar for GNOME Shell: draws the graphs in the panel (top bar or Dash to Panel).
 // The measuring is done by the `glassbar` program (Rust, rust/src/linux in the repo), started here as
 // `glassbar --feed`: it prints one JSON message per line ("setup" when the look or the hardware changes,
-// "tick" every sample) and reads commands on stdin (reload, debug on|off, elog <text>, quit).
+// "tick" every sample, "note" for a notification) and reads commands on stdin (reload, debug on|off,
+// elog <text>, theme <name>, savetheme, quit). panelLook.js passes [taskbar] on to the panel itself.
 // This file only keeps the ring buffers and draws them; it is a port of rust/src/render.rs to Cairo.
 //
 // Logs: everything here goes to the journal as "Glassbar: ..." and, while the debug log is on, also
@@ -21,6 +22,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {PanelLook} from './panelLook.js';
 
 const BATTERY_W = 20;
 const SPACE = 3;
@@ -132,6 +134,11 @@ export default class GlassbarExtension extends Extension {
         this._draws = 0;
         this._placement = null;
         this._fontKey = '';
+        this._theme = '';
+        this._themeMissing = false;
+        this._themeFile = '';
+        this._themesDir = '';
+        this._panelLook = new PanelLook(m => this._log(m), GLib.build_filenamev([GLib.get_user_state_dir(), 'glassbar']));
         this._buildButton('right', 0);
         this._spawn();
         this._log(`enabled (GNOME Shell ${Config.PACKAGE_VERSION}, scale ${this._scale()})`);
@@ -141,6 +148,8 @@ export default class GlassbarExtension extends Extension {
         this._stopping = true;
         if (this._respawnId) { GLib.source_remove(this._respawnId); this._respawnId = 0; }
         this._stopHelper();
+        this._panelLook?.destroy();
+        this._panelLook = null;
         this._destroyTip();
         this._button?.destroy();
         this._button = null;
@@ -186,6 +195,8 @@ export default class GlassbarExtension extends Extension {
     _buildMenu() {
         const menu = this._button.menu;
         menu.addAction('Edit look', () => this._openFile(this._cfgPath));
+        this._themeItem = new PopupMenu.PopupSubMenuMenuItem('Theme');
+        menu.addMenuItem(this._themeItem);
         menu.addAction('Reload settings', () => this._send('reload'));
         this._debugItem = new PopupMenu.PopupSwitchMenuItem('Debug log', this._debug);
         this._debugItem.connect('toggled', (item, state) => {
@@ -207,8 +218,38 @@ export default class GlassbarExtension extends Extension {
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         menu.addMenuItem(this._infoItem);
         menu.connect('open-state-changed', (m, open) => {
+            if (open) this._fillThemes();
             if (open) this._infoItem.label.text = `Glassbar ${this.metadata['version-name'] ?? ''}: ${this._proc ? `measuring (pid ${this._proc.get_identifier()})` : this._status}`;
         });
+    }
+
+    /** The Theme submenu: every .ini in the themes folder, plus save / edit / folder. Read on each open. */
+    _fillThemes() {
+        const item = this._themeItem, sub = item.menu;
+        sub.removeAll();
+        item.label.text = this._theme ? `Theme: ${this._theme}${this._themeMissing ? ' (file missing)' : ''}` : 'Theme: none';
+        const names = [];
+        if (this._themesDir) {
+            try {
+                const en = Gio.File.new_for_path(this._themesDir).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+                let info;
+                while ((info = en.next_file(null))) {
+                    const n = info.get_name();
+                    if (/\.ini$/i.test(n)) names.push(n.slice(0, -4));
+                }
+                en.close(null);
+            } catch (e) { this._log(`themes folder: ${e.message}`); }
+        }
+        names.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+        const check = PopupMenu.Ornament.CHECK ?? PopupMenu.Ornament.DOT;
+        for (const n of [...names, null]) {
+            const it = sub.addAction(n ?? 'None (colours from Glassbar.ini)', () => this._send(`theme ${n ?? 'none'}`));
+            if ((n ?? '') === this._theme) it.setOrnament(check);
+        }
+        sub.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        sub.addAction('Save current look as a theme', () => this._send('savetheme'));
+        sub.addAction('Edit this theme', () => this._openFile(this._theme && !this._themeMissing ? this._themeFile : this._cfgPath));
+        sub.addAction('Open themes folder', () => this._openFile(this._themesDir));
     }
 
     _openFile(path) {
@@ -347,12 +388,18 @@ export default class GlassbarExtension extends Extension {
     _onMessage(msg) {
         if (msg.k === 'setup') this._onSetup(msg);
         else if (msg.k === 'tick') this._onTick(msg);
+        else if (msg.k === 'note') Main.notify('Glassbar', msg.text);
     }
 
     _onSetup(msg) {
         this._look = msg.look;
         this._cfgPath = msg.cfg;
         this._logPath = msg.log;
+        this._theme = msg.theme ?? '';
+        this._themeMissing = !!msg.theme_missing;
+        this._themeFile = msg.theme_file ?? '';
+        this._themesDir = msg.themes_dir ?? '';
+        this._panelLook?.apply({style: this._look.tb_style, color: this._look.tb_color >>> 0, normalMax: this._look.tb_normal_max});
         if (this._debug !== msg.debug) {
             this._debug = msg.debug;
             this._debugItem?.setToggleState(msg.debug);

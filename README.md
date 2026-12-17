@@ -18,6 +18,7 @@ A tiny system monitor docked in the **Windows 10 taskbar**, just left of the tra
 - **Transparent taskbar**: `clear`, `tint`, `blur`, `acrylic` or `opaque`; switches back to the normal look while a window is maximised or fullscreen on that screen
 - **While Start is open** (right-click menu, or `start_look` in `[taskbar]`): Windows lifts the taskbar above the graphs whenever Start / Search / Task View opens, so a solid taskbar hides them. Pick `see-through` (default: graphs stay visible), `tint` (half-transparent dark, graphs dimmed) or `normal` (Windows' look, graphs hidden until Start closes; over a fullscreen app it goes see-through anyway). Replaces `normal_when_start_open`, which is still read if `start_look` is missing
 - Everything is styled from a plain `Glassbar.ini` (colours, opacity, sizes, fonts, graph style, history length...) and **reloads live** when you save it
+- **Themes**: colours and look live in their own small file in a `themes` folder next to `Glassbar.ini`, so a theme can be copied, shared or swapped on its own (see [Themes](#themes))
 
 ## How light is it?
 
@@ -61,6 +62,31 @@ If you were using TranslucentTB, quit it first, or set `[taskbar] style = normal
 | `[debug]` | `log = true` writes a debug log (below) |
 
 Colours are `#RRGGBB` or `#AARRGGBB` (AA = opacity) or `none`.
+
+## Themes
+
+*Linux so far: the Windows and macOS builds get the same `themes` folder and menu next.*
+
+A theme is a short `.ini` file in the `themes` folder next to `Glassbar.ini`. It holds only colours and looks
+(`[taskbar] style / color`, `[look]`, text colour, size and shadow, and the colour of every graph) and never sizes,
+graphs or timing, so swapping themes can't move anything. `Glassbar.ini` says which one is used:
+
+```ini
+[theme]
+name = aurora-australis   ; themes/aurora-australis.ini; none = use the colours in Glassbar.ini
+```
+
+A theme wins over the same keys in `Glassbar.ini`; anything it leaves out comes from `Glassbar.ini`. Glassbar ships
+`classic` (its original colours) and `aurora-australis`. To share a theme, send the file; to use one, drop it in the
+folder and pick it. Editing a theme file reloads live, like `Glassbar.ini`. Font names aren't part of a theme
+because they differ between Windows, macOS and Linux.
+
+On Linux the right-click menu has **Theme**: every theme in the folder, *Save current look as a theme* (writes
+`my-theme-1.ini` and switches to it; rename the file to rename the theme), *Edit this theme* and *Open themes folder*.
+
+**Upgrading from a version without themes**: on its first start Glassbar copies `Glassbar.ini` to
+`Glassbar.ini.before-themes`, moves its colours into `themes/my-look.ini` (or uses `classic` if they were the
+original ones) and takes them out of `Glassbar.ini`. Everything else in the file is kept as it was.
 
 ## Troubleshooting
 

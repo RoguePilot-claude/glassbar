@@ -24,6 +24,9 @@ impl Ini {
 
     pub fn str(&self, k: &str, d: &str) -> String { self.0.get(k).cloned().unwrap_or_else(|| d.to_string()) }
 
+    /// The raw value of "section.key", if the file has it.
+    pub fn get(&self, k: &str) -> Option<&str> { self.0.get(k).map(String::as_str) }
+
     pub fn num(&self, k: &str, d: f64, min: f64, max: f64) -> f64 {
         let v = self.0.get(k).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(d);
         v.clamp(min, max)

@@ -17,6 +17,15 @@ double-click for System Monitor, hover for details. **Updating**: unpack the new
 
 `sha256sum -c Glassbar-linux-x86_64.tar.gz.sha256` checks the download against the hash shown in the GitHub Actions run that built it.
 
+## The panel's look
+
+`[taskbar] style` works on Linux too, through whatever draws the panel: `normal` leaves it alone, `clear` makes it
+see-through, `tint` see-through with `color` (#AARRGGBB, AA = how solid), `blur` / `acrylic` the same plus Blur my
+Shell's panel blur, `opaque` solid `color`. With **Dash to Panel** Glassbar sets Dash to Panel's own transparency
+settings, and `normal_when_maximized = true` turns on its dynamic opacity (solid while a window is maximised). On
+GNOME's plain top bar it sets the bar's background colour. While the style isn't `normal`, Glassbar looks after those
+Dash to Panel settings; the originals come back when you set `normal` or switch Glassbar off.
+
 ## How it fits together
 
 On GNOME only a Shell extension can draw inside the panel (on X11 and on Wayland alike), so the Linux
@@ -45,7 +54,9 @@ Where the numbers come from (no root needed):
 |---|---|
 | helper | `~/.local/bin/glassbar` |
 | extension | `~/.local/share/gnome-shell/extensions/glassbar@roguepilot.github.io/` |
-| settings | `~/.config/glassbar/Glassbar.ini` (created on first run, reloads live). Linux has `[panel] position / index` and `[disk] show_unmounted / exclude`; `[taskbar]` is not used (the panel's look belongs to Dash to Panel / Blur my Shell) |
+| settings | `~/.config/glassbar/Glassbar.ini` (created on first run, reloads live). Linux has `[panel] position / index` and `[disk] show_unmounted / exclude`; `[theme] name` picks a theme from the folder below |
+| themes | `~/.config/glassbar/themes/*.ini` (colours and look; see Themes in the README) |
+| panel originals | `~/.local/state/glassbar/panel-original.json`: Dash to Panel / Blur my Shell settings as they were before `[taskbar]` changed them (put back and deleted when the style is `normal` again or Glassbar is switched off) |
 | debug log | `~/.local/state/glassbar/Glassbar.log` (rolls to `Glassbar.old.log` at 5 MB). With the debug log on, the extension's own messages are written here too, marked `[panel]` |
 | journal | the extension also logs to gnome-shell's journal as `Glassbar: ...`; helper crashes (panics) show up there |
 
@@ -73,7 +84,7 @@ Rust tests: `glassbar-dev test` (JSON writer, drive labels, Linux default settin
 - Graphs appear left of the tray icons in Dash to Panel; height fills the panel
 - Values match `glassbar --print`, `nvidia-smi`, System Monitor
 - Hover each graph: tooltip above the panel with per-card / per-drive lines, peaks, temperatures
-- Right-click: menu (Edit look, Reload settings, Debug log, Open debug log, System Monitor, Restart measuring)
+- Right-click: menu (Edit look, Theme, Reload settings, Debug log, Open debug log, System Monitor, Restart measuring)
 - Double-click: System Monitor opens
 - Save `Glassbar.ini` with another `width`, `order` or colours: the panel updates within a second
 - `[panel] position = center` moves it

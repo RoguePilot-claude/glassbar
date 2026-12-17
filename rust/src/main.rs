@@ -7,6 +7,7 @@
 
 #[cfg_attr(not(windows), allow(dead_code))] // the [taskbar] settings are Windows-only
 mod config;
+mod theme;
 
 #[cfg(windows)] mod ffi;
 #[cfg(windows)] mod log;
