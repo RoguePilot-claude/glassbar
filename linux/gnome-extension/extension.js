@@ -24,6 +24,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const BATTERY_W = 20;
 const SPACE = 3;
+const MIN_SQUEEZE = 0.6; // narrowest the numbers get squeezed before the rest is cut off at the graph's edge
 
 // ---- colours: 0xAARRGGBB numbers, as in Glassbar.ini
 
@@ -573,19 +574,30 @@ export default class GlassbarExtension extends Extension {
         const widths = m.text.map(([t]) => this._measure(t)[0]);
         const total = widths.reduce((a, b) => a + b, 0) + SPACE * Math.max(widths.length - 1, 0);
         const y = l.text_pos === 'bottom' ? r.y + r.h - th - 1 : l.text_pos === 'center' ? r.y + (r.h - th) / 2 : r.y + 1;
-        let x = r.x + r.w - 3 - total;
+        // wider than the graph (three GPUs, long drive names): squeeze the numbers sideways, and
+        // never draw past the graph's edges into the next one
+        const avail = r.w - 6;
+        const k = total > avail ? Math.max(avail / total, MIN_SQUEEZE) : 1;
+        const used = total * k;
+        cr.save();
+        cr.rectangle(r.x, r.y - th, r.w, r.h + 2 * th);
+        cr.clip();
+        cr.translate(r.x + r.w - 3 - used, 0);
+        cr.scale(k, 1);
+        let x = 0;
         m.text.forEach(([t, c], i) => {
             this._label(cr, t, x, y, l.colored_values && alpha(c) > 0 ? lighten(c) : l.text_color);
             x += widths[i] + SPACE;
         });
+        cr.restore();
         if (m.warn) {
             this._label(cr, m.warn, r.x + 3, y, l.warn_color); // always shown
         } else if (l.show_labels && m.icon) {
             const iw = Math.max(Math.round(th), 8); // drive symbol, as wide as the text is tall
-            if (r.x + 3 + iw + SPACE <= r.x + r.w - 3 - total) this._drawDrive(cr, r.x + 3, y, iw, th);
+            if (r.x + 3 + iw + SPACE <= r.x + r.w - 3 - used) this._drawDrive(cr, r.x + 3, y, iw, th);
         } else if (l.show_labels && m.label) {
             const lw = this._measure(m.label)[0];
-            if (r.x + 3 + lw + SPACE <= r.x + r.w - 3 - total) this._label(cr, m.label, r.x + 3, y, l.text_color);
+            if (r.x + 3 + lw + SPACE <= r.x + r.w - 3 - used) this._label(cr, m.label, r.x + 3, y, l.text_color);
         }
     }
 

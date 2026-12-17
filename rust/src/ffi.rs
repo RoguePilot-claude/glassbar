@@ -181,6 +181,9 @@ windows_targets::link!("gdiplus.dll" "system" fn GdipFillPolygon(g: Ptr, brush: 
 windows_targets::link!("gdiplus.dll" "system" fn GdipDrawLines(g: Ptr, pen: Ptr, pts: *const PointF, count: i32) -> i32);
 windows_targets::link!("gdiplus.dll" "system" fn GdipSetClipRect(g: Ptr, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32);
 windows_targets::link!("gdiplus.dll" "system" fn GdipResetClip(g: Ptr) -> i32);
+windows_targets::link!("gdiplus.dll" "system" fn GdipTranslateWorldTransform(g: Ptr, dx: f32, dy: f32, order: i32) -> i32);
+windows_targets::link!("gdiplus.dll" "system" fn GdipScaleWorldTransform(g: Ptr, sx: f32, sy: f32, order: i32) -> i32);
+windows_targets::link!("gdiplus.dll" "system" fn GdipResetWorldTransform(g: Ptr) -> i32);
 windows_targets::link!("gdiplus.dll" "system" fn GdipCreateFontFamilyFromName(name: *const u16, coll: Ptr, fam: *mut Ptr) -> i32);
 windows_targets::link!("gdiplus.dll" "system" fn GdipDeleteFontFamily(fam: Ptr) -> i32);
 windows_targets::link!("gdiplus.dll" "system" fn GdipCreateFont(fam: Ptr, size: f32, style: i32, unit: i32, font: *mut Ptr) -> i32);

@@ -310,6 +310,7 @@ impl Renderer {
 
     unsafe fn draw_text(&self, g: Ptr, r: RectF, m: &Meter, look: &Look) {
         const SPACE: f32 = 3.0;
+        const MIN_SQUEEZE: f32 = 0.6; // narrowest the numbers get before the rest is cut off at the edge
         let mut th = 0.0f32;
         GdipGetFontHeight(self.font, g, &mut th);
         let widths: Vec<f32> = m.values.iter().map(|(s, _)| self.measure(g, s)).collect();
@@ -319,20 +320,30 @@ impl Renderer {
             TextPos::Bottom => r.y + r.h - th - 1.0,
             TextPos::Center => r.y + (r.h - th) / 2.0,
         };
-        let mut x = r.x + r.w - 3.0 - total;
+        // wider than the graph (three GPUs, long drive names): squeeze the numbers sideways, and
+        // never draw past the graph's edges into the next one
+        let avail = r.w - 6.0;
+        let k = if total > avail { (avail / total).max(MIN_SQUEEZE) } else { 1.0 };
+        let used = total * k;
+        GdipSetClipRect(g, r.x, r.y - th, r.w, r.h + 2.0 * th, 0);
+        GdipTranslateWorldTransform(g, r.x + r.w - 3.0 - used, 0.0, 0); // 0 = MatrixOrderPrepend
+        GdipScaleWorldTransform(g, k, 1.0, 0);
+        let mut x = 0.0;
         for ((s, c), w) in m.values.iter().zip(&widths) {
             let color = if look.colored_values && alpha(*c) > 0 { lighten(*c) } else { look.text_color };
             self.label(g, s, x, y, color, look);
             x += w + SPACE;
         }
+        GdipResetWorldTransform(g);
+        GdipResetClip(g);
         if let Some(w) = &m.warn {
             self.label(g, w, r.x + 3.0, y, look.warn_color, look); // always shown
         } else if look.show_labels && m.icon {
             let iw = th.round().max(8.0); // drive symbol, as wide as the text is tall
-            if r.x + 3.0 + iw + SPACE <= r.x + r.w - 3.0 - total { draw_drive(g, r.x + 3.0, y, iw, th, look); }
+            if r.x + 3.0 + iw + SPACE <= r.x + r.w - 3.0 - used { draw_drive(g, r.x + 3.0, y, iw, th, look); }
         } else if look.show_labels && !m.label.is_empty() {
             let lw = self.measure(g, &m.label);
-            if r.x + 3.0 + lw + SPACE <= r.x + r.w - 3.0 - total { self.label(g, &m.label, r.x + 3.0, y, look.text_color, look); }
+            if r.x + 3.0 + lw + SPACE <= r.x + r.w - 3.0 - used { self.label(g, &m.label, r.x + 3.0, y, look.text_color, look); }
         }
     }
 
