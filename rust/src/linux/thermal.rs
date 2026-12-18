@@ -64,14 +64,25 @@ fn find_cpu_sensor() -> Option<PathBuf> {
     None
 }
 
-/// Total package + core throttle events across all CPUs.
+/// Total package + core throttle events. Every logical CPU shows its package's counter and
+/// hyper-threads show their core's, so each package / physical core is counted once
+/// (summing every cpuN reported one event as 4, 8, 16... times).
 fn throttle_count() -> Option<u64> {
     let rd = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut seen = std::collections::HashSet::new();
     let mut sum = None;
     for e in rd.flatten() {
-        let tt = e.path().join("thermal_throttle");
-        for f in ["package_throttle_count", "core_throttle_count"] {
-            if let Some(v) = read_num(tt.join(f)) { *sum.get_or_insert(0u64) += v as u64; }
+        let p = e.path();
+        let tt = p.join("thermal_throttle");
+        let pkg = read(p.join("topology/physical_package_id")).unwrap_or_default();
+        let core = read(p.join("topology/core_id")).unwrap_or_default();
+        let cpu = e.file_name().to_string_lossy().into_owned();
+        for (f, key) in [("package_throttle_count", format!("p{pkg}")), ("core_throttle_count", format!("c{pkg}/{core}"))] {
+            // no topology info: fall back to counting this CPU on its own
+            let key = if pkg.is_empty() { format!("{key}{cpu}") } else { key };
+            if let Some(v) = read_num(tt.join(f)) {
+                if seen.insert(key) { *sum.get_or_insert(0u64) += v as u64; }
+            }
         }
     }
     sum
