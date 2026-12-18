@@ -135,14 +135,24 @@ const HOW_TO: &str = "; Put this file in Glassbar's themes folder (right-click t
 /// What `[theme] name` says, made safe to use as a file name. None = no theme (colours from Glassbar.ini).
 pub fn name_of(settings: &Ini) -> Option<String> {
     let n = settings.get("theme.name")?.trim();
-    let n = n.strip_suffix(".ini").unwrap_or(n);
-    let n: String = n.chars().filter(|c| c.is_alphanumeric() || " _-.".contains(*c)).collect();
+    let n = if n.to_ascii_lowercase().ends_with(".ini") { &n[..n.len() - 4] } else { n };
+    // Only what can't be in a file name (or would leave the themes folder) goes: the menu lists
+    // every .ini in the folder, so "Neon (v2)" or "Rogue's" must still find its file.
+    let n: String = n.chars().filter(|&c| !c.is_control() && !"/\\<>:\"|?*;".contains(c)).collect();
     let n = n.trim_matches(['.', ' ']).to_string();
     if n.is_empty() || n.eq_ignore_ascii_case("none") { None } else { Some(n) }
 }
 
 pub fn dir(cfg_path: &Path) -> PathBuf { cfg_path.with_file_name("themes") }
-pub fn file(cfg_path: &Path, name: &str) -> PathBuf { dir(cfg_path).join(format!("{name}.ini")) }
+pub fn file(cfg_path: &Path, name: &str) -> PathBuf {
+    let d = dir(cfg_path);
+    let p = d.join(format!("{name}.ini"));
+    if p.exists() { return p; }
+    // "Dark.INI" is listed (the .ini check ignores case) but isn't "Dark.ini" on Linux
+    std::fs::read_dir(&d).into_iter().flatten().flatten().map(|e| e.path())
+        .find(|q| q.file_stem().is_some_and(|s| s == name) && q.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini")))
+        .unwrap_or(p)
+}
 
 /// Theme names in the themes folder, sorted.
 pub fn list(cfg_path: &Path) -> Vec<String> {
@@ -279,6 +289,22 @@ mod tests {
         assert_eq!(name_of(&Ini::parse("[theme]\nname = Neon Dusk.ini")).as_deref(), Some("Neon Dusk"));
         assert_eq!(name_of(&Ini::parse("[theme]\nname = none")), None);
         assert_eq!(name_of(&Ini::parse("[theme]\nname =")), None);
+        assert_eq!(name_of(&Ini::parse("[theme]\nname = Neon (v2)")).as_deref(), Some("Neon (v2)"));
+        assert_eq!(name_of(&Ini::parse("[theme]\nname = Dark.INI")).as_deref(), Some("Dark"));
+    }
+
+    #[test]
+    fn every_listed_theme_can_be_picked() {
+        let d = std::env::temp_dir().join(format!("glassbar-theme-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("themes")).unwrap();
+        let cfg = d.join("Glassbar.ini");
+        for f in ["Dark.INI", "Neon (v2).ini", "Rogue's.ini"] { std::fs::write(d.join("themes").join(f), "[look]\nborder = #123456\n").unwrap(); }
+        for name in list(&cfg) {
+            let a = active(&cfg, &Ini::parse(&format!("[theme]\nname = {name}")));
+            assert!(!a.missing, "{name} is in the menu but picking it says the file is missing");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

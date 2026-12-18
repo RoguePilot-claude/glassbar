@@ -18,7 +18,7 @@ impl Json {
         self.sep();
         if !v.is_finite() { self.0.push('0'); }
         else if v.fract() == 0.0 && v.abs() < 1e15 { let _ = write!(self.0, "{}", v as i64); }
-        else { let _ = write!(self.0, "{:.3}", v); let t = self.0.trim_end_matches('0').len(); self.0.truncate(t); }
+        else { let _ = write!(self.0, "{:.3}", v); let t = self.0.trim_end_matches('0').trim_end_matches('.').len(); self.0.truncate(t); }
         self
     }
     pub fn int(&mut self, v: i64) -> &mut Self { self.sep(); let _ = write!(self.0, "{v}"); self }
@@ -51,5 +51,12 @@ mod tests {
         let mut j = Json::new();
         j.obj().kv_str("k", "a\"b").key("v").arr().num(1.0).num(2.5).num(0.125).end_arr().key("n").null().end_obj();
         assert_eq!(j.0, r#"{"k":"a\"b","v":[1,2.5,0.125],"n":null}"#);
+    }
+    #[test]
+    fn near_whole_numbers_stay_valid_json() {
+        // 0.9998 rounds to "1.000"; trimming only zeros left "1.", which JSON.parse rejects.
+        let mut j = Json::new();
+        j.arr().num(0.9998).num(2.0001).num(-0.0001).num(10.5).end_arr();
+        assert_eq!(j.0, "[1,2,-0,10.5]");
     }
 }
