@@ -135,7 +135,8 @@ impl Look {
             show_labels: c.bool("text.show_labels", true),
             colored_values: c.bool("text.colored_values", true),
             sample_ms,
-            samples: ((hist * 1000 / sample_ms) as usize).clamp(2, 2000),
+            // Up to 3600 s at 250 ms: the most the two settings above allow.
+            samples: ((hist * 1000 / sample_ms) as usize).clamp(2, 3600 * 1000 / 250),
             labels,
             cpu_color: c.color("cpu.color", "#4FC3F7"),
             per_core: c.bool("cpu.per_core", true),
@@ -275,3 +276,19 @@ low_color      = #E57373
 [debug]
 log = false   ; true = write what Glassbar is doing to Glassbar.log (also in the right-click menu)
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn look(extra: &str) -> Look { Look::from(&Ini::parse(&format!("{DEFAULT_INI}\n{extra}"))) }
+
+    #[test]
+    fn history_seconds_is_honoured_up_to_its_limit() {
+        // An hour at the default 1 s sampling is 3600 samples, not cut to 2000 (33 min).
+        assert_eq!(look("[timing]\nhistory_seconds = 3600").samples, 3600);
+        // Fast sampling: 10 minutes at 250 ms is 2400 samples, not 500 s of history.
+        assert_eq!(look("[timing]\nsample_ms = 250\nhistory_seconds = 600").samples, 2400);
+        assert_eq!(look("").samples, 60);
+    }
+}
