@@ -212,7 +212,13 @@ export default class GlassbarExtension extends Extension {
         menu.addAction('Restart measuring', () => {
             this._log('restart asked from the menu');
             this._backoff = 0;
-            this._stopHelper();
+            if (this._proc) {
+                this._stopHelper();
+            } else {
+                // not running (crashed or not found): a backed-off retry can be a minute away, start now
+                if (this._respawnId) { GLib.source_remove(this._respawnId); this._respawnId = 0; }
+                this._spawn();
+            }
         });
         this._infoItem = new PopupMenu.PopupMenuItem('Glassbar', {reactive: false});
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
