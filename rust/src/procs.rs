@@ -4,7 +4,9 @@
 //!  - CPU: user + kernel time, as a share of the whole CPU (Task Manager's Processes tab)
 //!  - RAM: private working set (Task Manager's "Memory" column)
 //!  - Disk: read + write bytes the program asked for. Windows only counts per-program disk traffic with
-//!    an admin-only kernel trace, so this is file I/O: it includes reads served from the file cache.
+//!    an admin-only kernel trace, so this is every read and write the program makes: it includes reads
+//!    served from the file cache and pipe / device traffic (a browser talking to its own tab processes
+//!    shows a few MB/s here with the disk idle).
 //!  - GPU: from the GPU Engine counters' pid_ part (sampler.rs), like Task Manager's GPU column.
 //!
 //! Network per program is not measured: Windows has no per-process traffic counters without admin.
@@ -67,7 +69,10 @@ impl Procs {
 
     /// One sample. `gpu`: busy % per pid from the GPU Engine counters (empty if not measured).
     pub fn sample(&mut self, want: &[Kind], gpu: &HashMap<u32, f64>) {
-        if !self.query() { return; }
+        if !self.query() { // no stale names against this sample
+            for l in [&mut self.cpu, &mut self.ram, &mut self.disk, &mut self.gpu] { l.clear(); }
+            return;
+        }
         let now = Instant::now();
         let secs = self.last.map(|t| now.duration_since(t).as_secs_f64()).filter(|&s| s > 0.05);
         let first = self.last.is_none();

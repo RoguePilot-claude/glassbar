@@ -112,7 +112,7 @@ original ones) and takes them out of `Glassbar.ini`. Everything else in the file
 | CPU | every program (share of the whole CPU, like Task Manager) | every program; short commands that end between two samples count for the program that started them (bash, make, cargo) |
 | GPU | every program (busiest engine, like Task Manager's GPU column) | NVIDIA: every program (NVML). Intel / AMD: your own programs (DRM fdinfo) |
 | RAM | every program (private working set, Task Manager's "Memory") | every program (resident memory) |
-| Disk | every program, but as file reads + writes: includes reads served from the file cache (Windows only counts real disk traffic per program for admins) | your own programs only, real disk traffic; system services and other users' programs need root, which Glassbar doesn't use. Not split per drive |
+| Disk | every program, but as all its reads + writes: includes reads served from the file cache and traffic between programs (pipes), so a browser can show a few MB/s with the disk idle (Windows only counts real disk traffic per program for admins) | your own programs only, real disk traffic; system services and other users' programs need root, which Glassbar doesn't use. Not split per drive |
 | Network | not available: Windows keeps no per-program traffic counters without admin rights | not available: Linux keeps no per-process traffic counters |
 
 A browser's many processes count as one program. The macOS build has no hover details yet.
