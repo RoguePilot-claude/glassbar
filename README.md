@@ -20,6 +20,19 @@ A tiny system monitor docked in the **Windows 10 taskbar**, just left of the tra
 - Everything is styled from a plain `Glassbar.ini` (colours, opacity, sizes, fonts, graph style, history length...) and **reloads live** when you save it
 - **Themes**: colours and look live in their own small file in a `themes` folder next to `Glassbar.ini`, so a theme can be copied, shared or swapped on its own (see [Themes](#themes))
 
+Glassbar runs on **Windows 10** (the main version), **Linux with GNOME** (graphs in the panel) and, experimentally, **macOS** (graphs in the menu bar).
+
+## What's new on `main` (not released yet)
+
+The latest release is **1.4.0** (14 December 2026). These are on `main` since then and will be in the next release:
+
+- **Themes** on Windows and Linux, with a *Theme* menu (see [Themes](#themes)). Bundled: `classic`, `aurora-australis`, `neon-dusk`
+- **Linux panel transparency**: `[taskbar] style` now works on Linux too, through Dash to Panel or GNOME's top bar (see [Linux](#linux-gnome))
+- Numbers that were wider than their graph (several GPUs, long drive names) no longer spill over the next graph; they are squeezed and clipped
+- `history_seconds` up to 3600 now really keeps an hour (it was cut at 2000 samples)
+- Linux: a heat throttle event is counted once, not once per CPU thread; *Restart measuring* also starts a helper that had stopped; the feed no longer drops a message when a number rounds to a whole number
+- Theme files with any name (spaces, brackets, apostrophes, `.INI`) can be picked from the menu
+
 ## How light is it?
 
 Written in Rust directly on the Win32 API (no runtime, no UI framework):
@@ -36,7 +49,7 @@ Almost all of that CPU time is Windows' own performance counters producing the n
 
 1. Download `Glassbar.exe` from [Releases](https://github.com/RoguePilot-claude/glassbar/releases/latest) (or build it) and put it in a folder you can write to.
 2. Run it. It creates `Glassbar.ini` next to itself on first run. Windows SmartScreen may warn because the exe isn't signed: *More info → Run anyway*.
-3. **Right-click the graphs** for: *Edit look*, *Reload config*, *Start with Windows*, *Taskbar while Start is open* (see-through / dark tint / Windows look), *Task Manager*, *Debug log*, *Exit*.
+3. **Right-click the graphs** for: *Edit look*, *Theme* (on `main`, next release), *Reload config*, *Start with Windows*, *Taskbar while Start is open* (see-through / dark tint / Windows look), *Task Manager*, *Debug log*, *Exit*.
    **Double-click** opens Task Manager.
 
 If you were using TranslucentTB, quit it first, or set `[taskbar] style = normal` in the ini to leave the taskbar alone.
@@ -65,7 +78,7 @@ Colours are `#RRGGBB` or `#AARRGGBB` (AA = opacity) or `none`.
 
 ## Themes
 
-*Linux so far: the Windows and macOS builds get the same `themes` folder and menu next.*
+*Windows and Linux, on `main` (next release after 1.4.0). The macOS build doesn't read themes yet.*
 
 A theme is a short `.ini` file in the `themes` folder next to `Glassbar.ini`. It holds only colours and looks
 (`[taskbar] style / color`, `[look]`, text colour, size and shadow, and the colour of every graph) and never sizes,
@@ -77,12 +90,14 @@ name = aurora-australis   ; themes/aurora-australis.ini; none = use the colours 
 ```
 
 A theme wins over the same keys in `Glassbar.ini`; anything it leaves out comes from `Glassbar.ini`. Glassbar ships
-`classic` (its original colours) and `aurora-australis`. To share a theme, send the file; to use one, drop it in the
+`classic` (its original colours), `aurora-australis` and `neon-dusk`, and writes them to the folder on start if they
+aren't there. To share a theme, send the file; to use one, drop it in the
 folder and pick it. Editing a theme file reloads live, like `Glassbar.ini`. Font names aren't part of a theme
 because they differ between Windows, macOS and Linux.
 
-On Linux the right-click menu has **Theme**: every theme in the folder, *Save current look as a theme* (writes
-`my-theme-1.ini` and switches to it; rename the file to rename the theme), *Edit this theme* and *Open themes folder*.
+The right-click menu has **Theme** (Windows and Linux): every theme in the folder, *Save current look as a (new) theme*
+(writes `my-theme-1.ini` and switches to it; rename the file to rename the theme), *Edit this theme* and *Open themes
+folder*. Theme files with any name can be picked, `.INI` in capitals included.
 
 **Upgrading from a version without themes**: on its first start Glassbar copies `Glassbar.ini` to
 `Glassbar.ini.before-themes`, moves its colours into `themes/my-look.ini` (or uses `classic` if they were the
@@ -112,6 +127,7 @@ If something goes wrong, note the time and look at the lines just before it. The
 - **Graphs disappear while Start is open**: `start_look = normal` keeps Windows' solid look, which covers them. Pick *See-through* or *Dark tint* under *Taskbar while Start is open*.
 - **Graphs missing after Explorer restarts**: they come back within a fraction of a second; if not, *Exit* and start Glassbar again.
 - **A network adapter is counted twice** (VPN, virtual machines): add part of its name to `[net] exclude`.
+- **A graph's numbers run over the graph next to it** (several GPUs or long drive names, 1.4.0 and older): fixed on `main`, in the next release.
 
 ## macOS (experimental)
 
@@ -121,7 +137,7 @@ The app isn't notarised by Apple, so macOS blocks the first launch: on macOS 15 
 
 ## Linux (GNOME)
 
-From 1.4.0 each release also has `Glassbar-linux-x86_64.tar.gz` for GNOME Shell 45 or later (Debian 13, Ubuntu 24.04, Fedora 39 and later). So far tested on GNOME 48 on X11 with Dash to Panel; Wayland and HiDPI scaling are untested. The graphs sit in the **panel**: the top bar, or the taskbar if you use Dash to Panel. A small GNOME extension draws them; the `glassbar` program does the measuring. Unpack the archive and run `./install.sh` (no root needed), restart GNOME Shell (X11: Alt+F2, `r`; Wayland: log out and in), then `gnome-extensions enable glassbar@roguepilot.github.io`. Hover details, peak dots, temperature warnings, battery, right-click menu and double-click for System Monitor all work; the taskbar transparency part doesn't apply (Dash to Panel and Blur my Shell already do that). Settings are in `~/.config/glassbar/Glassbar.ini` (same keys, plus `[panel]`; `[taskbar]` doesn't apply) and the debug log is `~/.local/state/glassbar/Glassbar.log`. Details and how it works: [docs/LINUX.md](docs/LINUX.md).
+From 1.4.0 each release also has `Glassbar-linux-x86_64.tar.gz` for GNOME Shell 45 or later (Debian 13, Ubuntu 24.04, Fedora 39 and later). So far tested on GNOME 48 on X11 with Dash to Panel; Wayland and HiDPI scaling are untested. The graphs sit in the **panel**: the top bar, or the taskbar if you use Dash to Panel. A small GNOME extension draws them; the `glassbar` program does the measuring. Unpack the archive and run `./install.sh` (no root needed), restart GNOME Shell (X11: Alt+F2, `r`; Wayland: log out and in), then `gnome-extensions enable glassbar@roguepilot.github.io`. Hover details, peak dots, temperature warnings, battery, right-click menu and double-click for System Monitor all work. On `main` (next release), `[taskbar] style` also works on Linux: Glassbar sets Dash to Panel's own transparency (or the top bar's background, plus Blur my Shell's blur for `blur` / `acrylic`) and puts the originals back on `normal` or when it is switched off. Settings are in `~/.config/glassbar/Glassbar.ini` (same keys, plus `[panel]`; in 1.4.0 `[taskbar]` doesn't apply) and the debug log is `~/.local/state/glassbar/Glassbar.log`. Details and how it works: [docs/LINUX.md](docs/LINUX.md).
 
 ## Build
 
@@ -132,11 +148,11 @@ cd rust
 cargo build --release
 ```
 
-`rust\build.cmd` builds, copies the exe to the repo root and restarts it.
+The same command builds the macOS app on a Mac and the `glassbar` helper on Linux. `rust\build.cmd` (Windows) builds, copies the exe to the repo root and restarts it; `linux/glassbar-dev` (Linux) has commands to build, install the helper and GNOME extension for your user, enable or disable it, restart the helper, and show its status or log (run it with no arguments for the list).
 
-`cargo test --release` runs the unit tests for the show / hide decisions. [docs/TESTING.md](docs/TESTING.md) has the manual checklist (fullscreen videos, games, multi-monitor, auto-hide, sleep, Explorer restart) and the live z-order probe in `tools/`.
+`cargo test --release` runs the unit tests: the show / hide decisions in `sight.rs` (Windows only), and themes, settings and the Linux feed on every platform. [docs/TESTING.md](docs/TESTING.md) has the manual checklist (fullscreen videos, games, multi-monitor, auto-hide, sleep, Explorer restart) and the live z-order probe in `tools/`.
 
-Release builds are made by [GitHub Actions](.github/workflows/build.yml) from the tagged commit, with the MSVC toolchain and a statically linked C runtime (no Visual C++ Redistributable needed). Each release has `Glassbar.exe.sha256` next to the exe, and the workflow run shows the same hash, so you can check the download was built from this source.
+Release builds are made by [GitHub Actions](.github/workflows/build.yml): every push to `main` builds all three (Windows exe, Mac zip, Linux tar.gz) as workflow artifacts, and pushing a tag like `v1.5.0` also attaches them to a GitHub release of that name. The version number is in `rust/Cargo.toml`. The Windows exe uses the MSVC toolchain and a statically linked C runtime (no Visual C++ Redistributable needed). Each download has a `.sha256` file next to it, and the workflow run shows the same hash, so you can check the download was built from this source.
 
 ## How it works
 
@@ -148,7 +164,7 @@ Release builds are made by [GitHub Actions](.github/workflows/build.yml) from th
 
 ## Limitations
 
-- Windows 10. The graphs go on the main taskbar only and need it horizontal (they hide themselves on a vertical taskbar); transparency applies to every taskbar, including other screens.
+- Windows 10. Windows 11 draws its taskbar differently and isn't supported; [docs/TESTING-WIN11.md](docs/TESTING-WIN11.md) is a checklist and probe for finding out what works there. The graphs go on the main taskbar only and need it horizontal (they hide themselves on a vertical taskbar); transparency applies to every taskbar, including other screens.
 - While Start / Search / Task View is open, the graphs can only show *through* the taskbar (see `start_look`), never above it: Windows puts the taskbar in a z-order band reserved for signed uiAccess apps.
 - Relies on Explorer's internal taskbar window classes, so a future Windows update could break the docking.
 
