@@ -14,14 +14,17 @@ pub mod gpu;
 pub mod json;
 pub mod log;
 pub mod meter;
+pub mod procs;
 pub mod sampler;
 pub mod thermal;
 
 use crate::config::{Battery, Ini, Look, Style, TextPos};
 use crate::theme;
+use crate::tops::{self, Kind};
 use crate::ldbg;
 use json::Json;
 use meter::Meter;
+use procs::Procs;
 use sampler::Sampler;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -61,6 +64,8 @@ struct App {
     extra: Extra,
     meters: Vec<Meter>,
     sampler: Sampler,
+    /// Per-program use for the hover details; None while they're off
+    procs: Option<Procs>,
     thermal: Option<Thermal>,
     temps_due: Instant,
     power: Option<Power>,
@@ -149,7 +154,7 @@ impl App {
         let extra = Extra::from(&Ini::parse(DEFAULT_INI_LINUX));
         let sampler = Sampler::new(&[], false, &[], &[], false);
         let mut app = App {
-            mode, cfg_path, cfg_time: None, theme: theme::active(Path::new(""), &Ini::parse("")), effective: String::new(), look, extra, meters: Vec::new(), sampler, thermal: None,
+            mode, cfg_path, cfg_time: None, theme: theme::active(Path::new(""), &Ini::parse("")), effective: String::new(), look, extra, meters: Vec::new(), sampler, procs: None, thermal: None,
             temps_due: Instant::now(), power: None, started: Instant::now(), ticks: 0, send_setup: true, sampler_key: String::new(),
         };
         app.load_config();
@@ -220,6 +225,7 @@ impl App {
                 let o = old.swap_remove(i);
                 for (s, os) in m.series.iter_mut().zip(o.series) { s.data = os.data; }
                 m.head = o.head;
+                m.tops = o.tops;
             }
             self.meters.push(m);
         }
@@ -233,7 +239,18 @@ impl App {
         let theme_mtime = self.theme.path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
         if (mtime.is_some() && mtime != self.cfg_time) || theme_mtime != self.theme.mtime { self.load_config(); }
 
+        let want = self.top_kinds();
+        self.sampler.gpus.want_procs = want.contains(&Kind::Gpu);
         self.sampler.sample();
+        if want.is_empty() {
+            self.procs = None;
+        } else {
+            let p = self.procs.get_or_insert_with(Procs::new);
+            let t = Instant::now();
+            p.sample(&want, &self.sampler.gpus.procs);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            if self.ticks % 60 == 1 { ldbg!("per-program measuring took {ms:.1} ms"); }
+        }
         if self.sampler.take_layout_changed() {
             ldbg!("hardware changed: {} cores, {} GPU(s), {} drive(s)", self.sampler.cores_v.len(), self.sampler.gpu_count(), self.sampler.disks.len());
             self.build_meters();
@@ -245,6 +262,11 @@ impl App {
         }
         self.power = thermal::battery();
         self.fill_values();
+        if let Some(p) = &self.procs {
+            for m in &mut self.meters {
+                if let Some(k) = Kind::of(&m.id) { m.tops.set(m.n, m.head, p.list(k).clone()); }
+            }
+        }
         for m in &mut self.meters { m.advance(); }
         self.set_warnings();
         if self.send_setup && self.mode == Mode::Feed { self.send_setup = false; emit(&self.setup_json()); }
@@ -321,6 +343,12 @@ impl App {
         for m in &mut self.meters {
             m.warn = match m.id.as_str() { "cpu" => cpu.clone(), "gpu" => gpu.clone(), _ => None };
         }
+    }
+
+    /// What to measure per program: the graphs on show, if the hover details want it.
+    fn top_kinds(&self) -> Vec<Kind> {
+        if !(self.look.tooltip && self.look.top_programs) { return Vec::new(); }
+        self.look.order.iter().filter_map(|id| Kind::of(id)).collect()
     }
 
     fn battery_shown(&self) -> Option<Power> {
@@ -471,6 +499,15 @@ impl App {
         if p.round() < 1.0 { String::new() } else { format!("   peak {}%  {}", p.round(), self.ago(age)) }
     }
 
+    /// The programs using the most at the graph's peak (the highest card / drive when there are several).
+    fn peak_tops(&self, m: &Meter, out: &mut Vec<(String, u32)>) {
+        let Some(kind) = Kind::of(&m.id).filter(|_| self.procs.is_some()) else { return };
+        let series = if kind == Kind::Cpu { 0..1.min(m.series.len()) } else { 0..m.series.len() }; // not the per-core lines
+        let Some((p, age)) = series.map(|si| m.peak(si)).max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1))) else { return };
+        if p.round() < 1.0 { return; }
+        for line in tops::lines(kind, m.tops.at(m.n, m.head, age), true) { out.push((line, 0)); }
+    }
+
     /// Lines for meter `i`, or for the battery when None.
     fn tip_lines(&self, slot: Option<usize>) -> Vec<(String, u32)> {
         let mut out: Vec<(String, u32)> = Vec::new();
@@ -544,6 +581,7 @@ impl App {
                 }
             }
         }
+        self.peak_tops(m, &mut out);
         let hist = self.look.samples as u64 * self.look.sample_ms as u64 / 1000;
         out.push((format!("Graph shows the last {}", if hist >= 120 { format!("{} min", hist / 60) } else { format!("{hist} s") }), 0x80FF_FFFF));
         out
@@ -627,7 +665,7 @@ index    = 0         ; place within that part: 0 = first (leftmost), -1 = last
 [taskbar]
 style                 = normal     ; the panel behind the graphs (Dash to Panel, or the top bar): normal (leave it alone) | clear | tint | blur | opaque
 color                 = #00000000  ; #AARRGGBB for tint / blur / opaque (AA = how solid)
-normal_when_maximized = true       ; Dash to Panel: solid again while a window is maximised
+normal_when_maximized = false      ; true = Dash to Panel goes solid while a window is maximised on its screen (off: the panel never covers a window on Linux)
 
 [layout]
 width      = 440        ; total width in pixels (max 600)
@@ -645,6 +683,7 @@ grid             = #2A2A2A
 grid_lines       = 3         ; horizontal guide lines per graph, 0 = none
 peak_markers     = true      ; dot at the highest point of each graph's history
 tooltip          = true      ; hover a graph for details: per-card / per-drive values, peaks and when they happened
+top_programs     = true      ; the details also name the 3 programs using the most at each peak (CPU, GPU, disk, RAM)
 style            = filled    ; filled | line | bars
 fill_alpha       = 90        ; opacity of the fill under the line, 0-255
 line_width       = 1.5
@@ -722,6 +761,8 @@ mod tests {
         let l = Look::from(&ini);
         assert_eq!(l.order, vec!["cpu", "gpu", "disk", "net"]);
         assert_eq!(l.font, "Sans");
+        // on: Dash to Panel stays solid whenever a window is maximised, so the panel never looks transparent
+        assert!(!l.tb_normal_max);
         let e = Extra::from(&ini);
         assert_eq!(e.panel_box, "right");
         assert!(e.disk_exclude.is_empty());

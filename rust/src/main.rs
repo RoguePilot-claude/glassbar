@@ -8,9 +8,11 @@
 #[cfg_attr(not(windows), allow(dead_code))] // the [taskbar] settings are Windows-only
 mod config;
 mod theme;
+#[cfg(any(windows, target_os = "linux"))] mod tops;
 
 #[cfg(windows)] mod ffi;
 #[cfg(windows)] mod log;
+#[cfg(windows)] mod procs;
 #[cfg(windows)] mod render;
 #[cfg(windows)] mod sampler;
 #[cfg(windows)] mod sight;

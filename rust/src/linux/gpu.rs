@@ -4,6 +4,9 @@
 //! - AMD: amdgpu's gpu_busy_percent.
 //! - Intel (and anything else with DRM fdinfo): engine busy time per client from /proc/*/fdinfo.
 //!   Only this user's processes can be read; the X server / compositor normally are.
+//!
+//! Per program (hover details, when asked with want_procs): NVML's per-process utilisation on NVIDIA
+//! (every process), the same fdinfo engine times per pid on Intel / AMD (this user's processes).
 use crate::ldbg;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
@@ -31,13 +34,20 @@ pub struct Gpus {
     nvml: Option<Nvml>,
     nvml_tried: bool,
     fd: FdInfo,
+    /// Measure per program too (filled into `procs` by sample()).
+    pub want_procs: bool,
+    /// Busy % per pid, the busiest card's figure when a program uses more than one.
+    pub procs: HashMap<u32, f64>,
+    nv_seen: HashMap<usize, u64>, // NVML handle -> newest per-process sample time read
 }
 
 fn read(p: impl AsRef<Path>) -> Option<String> { std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()) }
 fn hex(p: impl AsRef<Path>) -> u32 { read(p).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0) }
 
 impl Gpus {
-    pub fn new() -> Gpus { Gpus { list: Vec::new(), nvml: None, nvml_tried: false, fd: FdInfo::default() } }
+    pub fn new() -> Gpus {
+        Gpus { list: Vec::new(), nvml: None, nvml_tried: false, fd: FdInfo::default(), want_procs: false, procs: HashMap::new(), nv_seen: HashMap::new() }
+    }
 
     /// (Re)discover the cards. Returns true if the list changed.
     pub fn discover(&mut self) -> bool {
@@ -82,8 +92,23 @@ impl Gpus {
 
     /// Busy % per card, in list order.
     pub fn sample(&mut self) -> Vec<f64> {
-        let need_fd = self.list.iter().any(|g| g.vendor != NVIDIA && g.vendor != AMD);
+        // AMD's own busy figure covers the card; per program it comes from fdinfo like Intel's
+        let need_fd = self.list.iter().any(|g| g.vendor != NVIDIA && (g.vendor != AMD || self.want_procs));
         let fd = if need_fd { self.fd.sample() } else { HashMap::new() };
+        self.procs.clear();
+        if self.want_procs {
+            for (&pid, &v) in &self.fd.per_pid { self.procs.insert(pid, v); }
+            if let Some(n) = &self.nvml {
+                for g in self.list.iter().filter(|g| g.vendor == NVIDIA && !suspended(&g.dev)) {
+                    let Some(h) = g.nv else { continue };
+                    let seen = self.nv_seen.entry(h).or_insert(0);
+                    for (pid, v) in n.per_process(h, seen) {
+                        let e = self.procs.entry(pid).or_insert(0.0);
+                        if v > *e { *e = v; }
+                    }
+                }
+            }
+        }
         self.list.iter().map(|g| {
             match g.vendor {
                 NVIDIA => match (&self.nvml, g.nv) {
@@ -154,10 +179,17 @@ type NvUtil = unsafe extern "C" fn(usize, *mut [u32; 2]) -> i32;
 type NvMem = unsafe extern "C" fn(usize, *mut [u64; 3]) -> i32;
 type NvTemp = unsafe extern "C" fn(usize, u32, *mut u32) -> i32;
 type NvReasons = unsafe extern "C" fn(usize, *mut u64) -> i32;
+type NvProcUtil = unsafe extern "C" fn(usize, *mut NvProcSample, *mut u32, u64) -> i32;
+
+/// nvmlProcessUtilizationSample_t
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvProcSample { pid: u32, time_us: u64, sm: u32, mem: u32, enc: u32, dec: u32 }
 
 struct Nvml {
     devices: Vec<(u32, u32, u32, usize)>, // pci domain, bus, device -> handle
     name: NvName, util: NvUtil, mem: Option<NvMem>, temp: NvTemp, threshold: Option<NvTemp>, reasons: Option<NvReasons>,
+    proc_util: Option<NvProcUtil>,
 }
 
 impl Nvml {
@@ -177,6 +209,7 @@ impl Nvml {
             let threshold = f(c"nvmlDeviceGetTemperatureThreshold").map(|p| std::mem::transmute::<*mut c_void, NvTemp>(p));
             let reasons = f(c"nvmlDeviceGetCurrentClocksEventReasons").or_else(|| f(c"nvmlDeviceGetCurrentClocksThrottleReasons"))
                 .map(|p| std::mem::transmute::<*mut c_void, NvReasons>(p));
+            let proc_util = f(c"nvmlDeviceGetProcessUtilization").map(|p| std::mem::transmute::<*mut c_void, NvProcUtil>(p));
             if init() != 0 { return None; }
             let mut n = 0u32;
             if count(&mut n) != 0 { return None; }
@@ -190,7 +223,7 @@ impl Nvml {
                 let w = |o: usize| u32::from_ne_bytes(buf[o..o + 4].try_into().unwrap());
                 devices.push((w(16), w(20), w(24), h));
             }
-            Some(Nvml { devices, name, util, mem, temp, threshold, reasons })
+            Some(Nvml { devices, name, util, mem, temp, threshold, reasons, proc_util })
         }
     }
 
@@ -219,6 +252,31 @@ impl Nvml {
         (unsafe { (self.util)(h, &mut u) } == 0).then_some(u[0] as f64)
     }
 
+    /// Busy % per pid since the newest sample read last time (`seen`, NVML's microsecond clock). Every
+    /// process on the card, other users' too. Busiest of the 3D / video encode / decode engines, like the card's figure.
+    fn per_process(&self, h: usize, seen: &mut u64) -> HashMap<u32, f64> {
+        let mut out = HashMap::new();
+        let Some(f) = self.proc_util else { return out };
+        let mut buf = vec![NvProcSample::default(); 64];
+        let mut n = buf.len() as u32;
+        let mut r = unsafe { f(h, buf.as_mut_ptr(), &mut n, *seen) };
+        if r == 7 /* NVML_ERROR_INSUFFICIENT_SIZE */ && n as usize > buf.len() {
+            buf = vec![NvProcSample::default(); n as usize + 16];
+            n = buf.len() as u32;
+            r = unsafe { f(h, buf.as_mut_ptr(), &mut n, *seen) };
+        }
+        if r != 0 { return out; } // NVML_ERROR_NOT_FOUND: nothing new since `seen`
+        for s in &buf[..(n as usize).min(buf.len())] {
+            if s.pid == 0 { continue; }
+            *seen = (*seen).max(s.time_us);
+            let ok = |x: u32| if x <= 100 { x } else { 0 }; // "not supported" comes back as a huge number
+            let v = ok(s.sm).max(ok(s.enc)).max(ok(s.dec)) as f64;
+            let e = out.entry(s.pid).or_insert(0.0);
+            if v > *e { *e = v; }
+        }
+        out
+    }
+
     fn temp(&self, h: usize, t: &mut GpuTemp) {
         unsafe {
             let mut v = 0u32;
@@ -243,6 +301,8 @@ struct FdInfo {
     scanned: Option<Instant>,
     last: HashMap<(String, u64), HashMap<String, u64>>, // (pdev, client id) -> engine -> ns
     last_t: Option<Instant>,
+    /// Busiest engine % per pid, from the last sample()
+    per_pid: HashMap<u32, f64>,
 }
 
 impl FdInfo {
@@ -251,6 +311,7 @@ impl FdInfo {
         if self.scanned.is_none_or(|t| t.elapsed().as_secs() >= 10) { self.scan(); }
         let mut now: HashMap<(String, u64), HashMap<String, u64>> = HashMap::new();
         let mut caps: HashMap<(String, String), u64> = HashMap::new();
+        let mut owner: HashMap<(String, u64), u32> = HashMap::new();
         self.files.retain(|f| {
             let Ok(text) = std::fs::read_to_string(f) else { return false }; // fd closed / process gone
             let (mut pdev, mut client) = (String::new(), None);
@@ -265,20 +326,35 @@ impl FdInfo {
                     if let Some(ns) = v.strip_suffix(" ns").and_then(|n| n.trim().parse().ok()) { eng.insert(e.to_string(), ns); }
                 }
             }
-            if let (false, Some(c)) = (pdev.is_empty(), client) { now.entry((pdev, c)).or_insert(eng); }
+            if let (false, Some(c)) = (pdev.is_empty(), client) {
+                // /proc/<pid>/fdinfo/<fd>
+                if let Some(pid) = f.parent().and_then(|p| p.parent()).and_then(|p| p.file_name()).and_then(|n| n.to_str()).and_then(|n| n.parse().ok()) {
+                    owner.entry((pdev.clone(), c)).or_insert(pid);
+                }
+                now.entry((pdev, c)).or_insert(eng);
+            }
             true
         });
         let t = Instant::now();
         let mut out: HashMap<String, f64> = HashMap::new();
+        self.per_pid.clear();
         if let Some(t0) = self.last_t {
             let dt = t.duration_since(t0).as_nanos() as f64;
             let mut busy: HashMap<(String, String), u64> = HashMap::new();
+            let mut pid_busy: HashMap<(u32, String, String), u64> = HashMap::new();
             for (key, eng) in &now {
                 let Some(prev) = self.last.get(key) else { continue }; // new client: from the next sample
                 for (e, &ns) in eng {
                     let d = ns.saturating_sub(prev.get(e).copied().unwrap_or(ns));
                     *busy.entry((key.0.clone(), e.clone())).or_default() += d;
+                    if let Some(&pid) = owner.get(key) { *pid_busy.entry((pid, key.0.clone(), e.clone())).or_default() += d; }
                 }
+            }
+            for ((pid, pdev, e), ns) in pid_busy {
+                let cap = caps.get(&(pdev, e)).copied().unwrap_or(1).max(1) as f64;
+                let pct = ns as f64 / dt / cap * 100.0;
+                let v = self.per_pid.entry(pid).or_default();
+                if pct > *v { *v = pct; }
             }
             for ((pdev, e), ns) in busy {
                 let cap = caps.get(&(pdev.clone(), e)).copied().unwrap_or(1).max(1) as f64;

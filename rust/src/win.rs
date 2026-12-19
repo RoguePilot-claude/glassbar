@@ -6,6 +6,8 @@ use crate::ffi::*;
 use crate::{dbg_log, log, sight, theme};
 use crate::render::{layout, BatteryView, Meter, Renderer};
 use crate::sampler::Sampler;
+use crate::procs::Procs;
+use crate::tops::{self, Kind};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -49,6 +51,8 @@ struct App {
     look: Look,
     meters: Vec<Meter>,
     sampler: Sampler,
+    /// Per-program use for the hover details; None while they're off
+    procs: Option<Procs>,
     renderer: Renderer,
     styler: Styler,
     taskbar: HWND,
@@ -86,7 +90,7 @@ impl App {
         let look = Look::from(&Ini::parse(""));
         let sampler = Sampler::new(&[], false, &[]);
         let mut app = App {
-            cfg_path, cfg_time: None, theme_name: None, theme_path: None, theme_time: None, look, meters: Vec::new(), sampler,
+            cfg_path, cfg_time: None, theme_name: None, theme_path: None, theme_time: None, look, meters: Vec::new(), sampler, procs: None,
             renderer: Renderer::new(), styler: Styler::new(),
             taskbar: 0, bar: 0, min: 0, meter: 0, placed: RECT::default(), tb_band: 0, owner_lost: false, covered: false, ticks: 0,
             tip: 0, tip_r: Renderer::new(), hover: None,
@@ -190,13 +194,21 @@ impl App {
                 for (s, os) in m.series.iter_mut().zip(o.series) { s.data = os.data; }
                 m.head = o.head;
                 m.values = o.values;
+                m.tops = o.tops;
             }
             self.meters.push(m);
         }
     }
 
     fn on_sample(&mut self) {
+        let want = self.top_kinds();
+        self.sampler.want_procs = want.contains(&Kind::Gpu);
         self.sampler.sample();
+        if want.is_empty() {
+            self.procs = None;
+        } else {
+            self.procs.get_or_insert_with(Procs::new).sample(&want, &self.sampler.gpu_procs);
+        }
         if self.sampler.take_layout_changed() { // cores / disks / GPUs changed
             dbg_log!("hardware changed: {} cores, {} GPU(s), {} drive(s)", self.sampler.cores_v.len(), self.sampler.gpu_count(), self.sampler.disks.len());
             self.build_meters();
@@ -240,6 +252,7 @@ impl App {
                     m.values.push((utf16(&format!("\u{2191}{}", rate(s.tx_v, bits))), cu));
                 }
             }
+            if let (Some(p), Some(k)) = (&self.procs, Kind::of(&m.id)) { m.tops.set(m.n, m.head, p.list(k).clone()); }
             m.advance();
         }
         self.gpu_busy.resize(s.gpu_v.len(), false);
@@ -361,6 +374,21 @@ impl App {
         match secs { 0 => "now".into(), 1..=59 => format!("{secs} s ago"), _ => format!("{} min {} s ago", secs / 60, secs % 60) }
     }
 
+    /// What to measure per program: the graphs on show, if the hover details want it.
+    fn top_kinds(&self) -> Vec<Kind> {
+        if !(self.look.tooltip && self.look.top_programs) { return Vec::new(); }
+        self.look.order.iter().filter_map(|id| Kind::of(id)).collect()
+    }
+
+    /// The programs using the most at the graph's peak (the highest card / drive when there are several).
+    fn peak_tops(&self, m: &Meter, out: &mut Vec<(String, u32)>) {
+        let Some(kind) = Kind::of(&m.id).filter(|_| self.procs.is_some()) else { return };
+        let series = if kind == Kind::Cpu { 0..1.min(m.series.len()) } else { 0..m.series.len() }; // not the per-core lines
+        let Some((p, age)) = series.map(|si| m.peak(si)).max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1))) else { return };
+        if p.round() < 1.0 { return; }
+        for line in tops::lines(kind, m.tops.at(m.n, m.head, age), false) { out.push((line, 0)); }
+    }
+
     /// "   peak 87%  12 s ago", or nothing if there was no activity in the history.
     fn peak_pct(&self, m: &Meter, si: usize) -> String {
         let (p, age) = m.peak(si);
@@ -436,6 +464,7 @@ impl App {
                         }
                     }
                 }
+                self.peak_tops(m, &mut out);
                 let hist = self.look.samples as u64 * self.look.sample_ms as u64 / 1000;
                 out.push((format!("Graph shows the last {}", if hist >= 120 { format!("{} min", hist / 60) } else { format!("{hist} s") }), 0x80FF_FFFF));
             }

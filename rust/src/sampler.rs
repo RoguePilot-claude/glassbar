@@ -108,6 +108,12 @@ pub struct Sampler {
     gpu_unknown_seen: bool,
     gpu_recheck: u32,
     engines: HashMap<(usize, u32, u32), f64>,
+    /// Measure GPU use per program too (filled into gpu_procs).
+    pub want_procs: bool,
+    /// Busy % per pid: its busiest engine, like Task Manager's GPU column.
+    pub gpu_procs: HashMap<u32, f64>,
+    proc_engines: HashMap<(u32, usize, u32, u32), f64>,
+    pid_tag: Vec<u16>,
     tags: [Vec<u16>; 4], // "_total", "phys_", "eng_", "_total" (disk, exact)
     // hardware discovered from the counters' own instance lists (re-checked every sample)
     core_keys: Vec<(u32, u32)>, // (group, index), sorted
@@ -153,6 +159,7 @@ impl Sampler {
             net_exclude: net_exclude.iter().map(|s| u16_lower(s)).collect(),
             gpus, gpu_unknown_seen: false, gpu_recheck: 0,
             engines: HashMap::new(),
+            want_procs: false, gpu_procs: HashMap::new(), proc_engines: HashMap::new(), pid_tag: u16_lower("pid_"),
             tags: [u16_lower("_total"), u16_lower("phys_"), u16_lower("eng_"), u16_lower("_total")],
             core_keys: Vec::new(), core_scratch: Vec::new(),
             disks: Vec::new(), disk_pdh_order: Vec::new(),
@@ -223,6 +230,8 @@ impl Sampler {
     fn sample_gpus(&mut self) {
         // Like Task Manager: sum each engine across processes, then each adapter shows its busiest engine.
         self.engines.clear();
+        self.proc_engines.clear();
+        self.gpu_procs.clear();
         let n = self.q.array(self.gpu);
         for i in 0..n {
             let v = self.q.item(i);
@@ -235,6 +244,14 @@ impl Sampler {
             let phys = num_after(name, &self.tags[1]).unwrap_or(0);
             let eng = num_after(name, &self.tags[2]).unwrap_or(0);
             *self.engines.entry((a, phys, eng)).or_insert(0.0) += v;
+            // "pid_1234_luid_..._phys_0_eng_3_engtype_3D"
+            if self.want_procs {
+                if let Some(pid) = num_after(name, &self.pid_tag) { *self.proc_engines.entry((pid, a, phys, eng)).or_insert(0.0) += v; }
+            }
+        }
+        for (&(pid, ..), &v) in &self.proc_engines {
+            let e = self.gpu_procs.entry(pid).or_insert(0.0);
+            if v > *e { *e = v; }
         }
         for v in self.gpu_v.iter_mut() { *v = 0.0; }
         for (&(a, _, _), &v) in &self.engines { if v > self.gpu_v[a] { self.gpu_v[a] = v; } }

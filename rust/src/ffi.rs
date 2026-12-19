@@ -131,6 +131,7 @@ windows_targets::link!("kernel32.dll" "system" fn GetModuleHandleW(name: *const 
 windows_targets::link!("kernel32.dll" "system" fn CreateMutexW(attr: Ptr, owner: BOOL, name: *const u16) -> HANDLE);
 windows_targets::link!("kernel32.dll" "system" fn GetLastError() -> u32);
 windows_targets::link!("kernel32.dll" "system" fn GlobalMemoryStatusEx(m: *mut MEMORYSTATUSEX) -> BOOL);
+windows_targets::link!("ntdll.dll" "system" fn NtQuerySystemInformation(class: u32, info: Ptr, len: u32, ret: *mut u32) -> i32);
 windows_targets::link!("kernel32.dll" "system" fn LoadLibraryW(name: *const u16) -> HANDLE);
 windows_targets::link!("kernel32.dll" "system" fn GetProcAddress(module: HANDLE, name: *const u8) -> usize);
 windows_targets::link!("kernel32.dll" "system" fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE);

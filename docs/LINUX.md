@@ -22,7 +22,9 @@ double-click for System Monitor, hover for details. **Updating**: unpack the new
 `[taskbar] style` works on Linux too, through whatever draws the panel: `normal` leaves it alone, `clear` makes it
 see-through, `tint` see-through with `color` (#AARRGGBB, AA = how solid), `blur` / `acrylic` the same plus Blur my
 Shell's panel blur, `opaque` solid `color`. With **Dash to Panel** Glassbar sets Dash to Panel's own transparency
-settings, and `normal_when_maximized = true` turns on its dynamic opacity (solid while a window is maximised). On
+settings, and `normal_when_maximized = true` turns on its dynamic opacity (solid while a window is maximised). That
+is off by default on Linux: GNOME's panel never sits over a window, and with it on, one maximised window anywhere on
+that screen keeps the panel solid, so it looks as if transparency never works. On
 GNOME's plain top bar it sets the bar's background colour. While the style isn't `normal`, Glassbar looks after those
 Dash to Panel settings; the originals come back when you set `normal` or switch Glassbar off.
 
@@ -83,7 +85,7 @@ Rust tests: `glassbar-dev test` (JSON writer, drive labels, Linux default settin
 
 - Graphs appear left of the tray icons in Dash to Panel; height fills the panel
 - Values match `glassbar --print`, `nvidia-smi`, System Monitor
-- Hover each graph: tooltip above the panel with per-card / per-drive lines, peaks, temperatures
+- Hover each graph: tooltip above the panel with per-card / per-drive lines, peaks, temperatures, and the 3 programs using the most at the peak (CPU, GPU, RAM, disk)
 - Right-click: menu (Edit look, Theme, Reload settings, Debug log, Open debug log, System Monitor, Restart measuring)
 - Double-click: System Monitor opens
 - Save `Glassbar.ini` with another `width`, `order` or colours: the panel updates within a second

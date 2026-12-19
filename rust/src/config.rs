@@ -89,7 +89,7 @@ pub struct Look {
     pub net_exclude: Vec<String>,
     pub tb_style: String, pub tb_color: u32, pub tb_start_look: StartLook, pub tb_normal_max: bool, pub tb_refresh_ms: u32,
     pub debug_log: bool,
-    pub tooltip: bool, pub peak_markers: bool,
+    pub tooltip: bool, pub peak_markers: bool, pub top_programs: bool,
     pub temps_on: bool, pub temps_poll_s: u32, pub cpu_warn: f64, pub gpu_warn: f64, pub warn_throttle: bool, pub warn_color: u32,
     pub battery: Battery, pub battery_low: f64, pub battery_charging: u32, pub battery_low_color: u32,
 }
@@ -167,6 +167,7 @@ impl Look {
             debug_log: c.bool("debug.log", false),
             tooltip: c.bool("look.tooltip", true),
             peak_markers: c.bool("look.peak_markers", true),
+            top_programs: c.bool("look.top_programs", true),
             temps_on: c.bool("temps.warnings", true),
             temps_poll_s: c.int("temps.poll_seconds", 60, 5, 3600) as u32,
             cpu_warn: c.num("temps.cpu_warn", 90.0, 40.0, 120.0),
@@ -210,6 +211,7 @@ grid             = #2A2A2A
 grid_lines       = 3         ; horizontal guide lines per graph, 0 = none
 peak_markers     = true      ; dot at the highest point of each graph's history
 tooltip          = true      ; hover a graph for details: per-card / per-drive values, peaks and when they happened
+top_programs     = true      ; the details also name the 3 programs using the most at each peak (CPU, GPU, disk, RAM)
 style            = filled    ; filled | line | bars
 fill_alpha       = 90        ; opacity of the fill under the line, 0-255
 line_width       = 1.5

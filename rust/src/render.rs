@@ -18,11 +18,13 @@ pub struct Meter {
     pub warn: Option<Vec<u16>>,
     /// Draw a small drive symbol instead of the text label ([disk] label = icon).
     pub icon: bool,
+    /// The programs using the most at each sample, lined up with the history (tops.rs).
+    pub tops: crate::tops::Ring,
 }
 
 impl Meter {
     pub fn new(id: &str, label: &str, n: usize) -> Meter {
-        Meter { id: id.into(), label: label.encode_utf16().collect(), series: Vec::new(), head: 0, n, is_rate: false, values: Vec::new(), warn: None, icon: label.eq_ignore_ascii_case("icon") }
+        Meter { id: id.into(), label: label.encode_utf16().collect(), series: Vec::new(), head: 0, n, is_rate: false, values: Vec::new(), warn: None, icon: label.eq_ignore_ascii_case("icon"), tops: Default::default() }
     }
     pub fn add(&mut self, color: u32, width: f32) -> &mut Series {
         self.series.push(Series { data: vec![0.0; self.n], color, fill: true, line: true, width });

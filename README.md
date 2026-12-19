@@ -12,6 +12,7 @@ A tiny system monitor docked in the **Windows 10 taskbar**, just left of the tra
 - **Works with any hardware**: cores, drives and graphics cards are discovered at start-up from Windows' own lists and re-checked while running. USB drives get a line when plugged in, and >64-thread CPUs are handled
 - 60 seconds of history per graph (up to an hour if you like), so you can see the spikes that happened while you weren't looking. A dot marks each graph's highest point
 - **Hover a graph for details**: each card, drive and direction with its current value, its peak and how long ago it happened; the busiest CPU threads; RAM in GB; temperatures
+- **Who caused the peak**: the CPU, GPU, disk and RAM details name the three programs using the most at the moment of the peak, with how much each used (Windows and Linux; `[look] top_programs = false` turns it off). See [what can be measured per program](#what-can-be-measured-per-program)
 - **Temperature warnings, otherwise invisible**: when the CPU or an NVIDIA graphics card runs hot or is being slowed down for heat, that graph's label turns orange and shows the temperature
 - **Battery indicator** on PCs with a battery (can be turned off)
 - **Gets out of the way**: hides while a fullscreen video, game or app covers the taskbar's screen, and while an auto-hiding taskbar is tucked away; comes back with the taskbar
@@ -27,7 +28,8 @@ Glassbar runs on **Windows 10** (the main version), **Linux with GNOME** (graphs
 The latest release is **1.4.0** (14 December 2026). These are on `main` since then and will be in the next release:
 
 - **Themes** on Windows and Linux, with a *Theme* menu (see [Themes](#themes)). Bundled: `classic`, `aurora-australis`, `neon-dusk`
-- **Linux panel transparency**: `[taskbar] style` now works on Linux too, through Dash to Panel or GNOME's top bar (see [Linux](#linux-gnome))
+- **Linux panel transparency**: `[taskbar] style` now works on Linux too, through Dash to Panel or GNOME's top bar (see [Linux](#linux-gnome)). `normal_when_maximized` is off by default on Linux: with it on, any maximised window kept Dash to Panel solid, so the panel never looked transparent
+- **Who caused the peak**: hovering the CPU, GPU, disk or RAM graph names the three programs using the most at the moment of the peak, with their use (Windows and Linux; see [what can be measured per program](#what-can-be-measured-per-program))
 - Numbers that were wider than their graph (several GPUs, long drive names) no longer spill over the next graph; they are squeezed and clipped
 - `history_seconds` up to 3600 now really keeps an hour (it was cut at 2000 samples)
 - Linux: a heat throttle event is counted once, not once per CPU thread; *Restart measuring* also starts a helper that had stopped; the feed no longer drops a message when a number rounds to a whole number
@@ -43,7 +45,7 @@ Written in Rust directly on the Win32 API (no runtime, no UI framework):
 | Private memory | ~6 MB |
 | CPU | ~0.15–0.25% of one core (measuring once per second) |
 
-Almost all of that CPU time is Windows' own performance counters producing the numbers. Drawing is GDI+ into a 32-bit bitmap shown with `UpdateLayeredWindow` once per second; long histories are squeezed to one point per pixel, so they cost the same. Temperatures are read once a minute. (With the debug log on it costs a little more.)
+Almost all of that CPU time is Windows' own performance counters producing the numbers. Drawing is GDI+ into a 32-bit bitmap shown with `UpdateLayeredWindow` once per second; long histories are squeezed to one point per pixel, so they cost the same. Temperatures are read once a minute. (With the debug log on it costs a little more.) Naming the programs behind each peak (`[look] top_programs`, on by default) reads the process list once per second as well: on Linux that measured about 0.5% of one core on a 4-thread PC (one walk over `/proc`); on Windows it is one system call per second and has not been measured yet. `top_programs = false` turns it off.
 
 ## Use
 
@@ -102,6 +104,18 @@ folder*. Theme files with any name can be picked, `.INI` in capitals included.
 **Upgrading from a version without themes**: on its first start Glassbar copies `Glassbar.ini` to
 `Glassbar.ini.before-themes`, moves its colours into `themes/my-look.ini` (or uses `classic` if they were the
 original ones) and takes them out of `Glassbar.ini`. Everything else in the file is kept as it was.
+
+## What can be measured per program
+
+| Graph | Windows | Linux |
+|---|---|---|
+| CPU | every program (share of the whole CPU, like Task Manager) | every program; short commands that end between two samples count for the program that started them (bash, make, cargo) |
+| GPU | every program (busiest engine, like Task Manager's GPU column) | NVIDIA: every program (NVML). Intel / AMD: your own programs (DRM fdinfo) |
+| RAM | every program (private working set, Task Manager's "Memory") | every program (resident memory) |
+| Disk | every program, but as file reads + writes: includes reads served from the file cache (Windows only counts real disk traffic per program for admins) | your own programs only, real disk traffic; system services and other users' programs need root, which Glassbar doesn't use. Not split per drive |
+| Network | not available: Windows keeps no per-program traffic counters without admin rights | not available: Linux keeps no per-process traffic counters |
+
+A browser's many processes count as one program. The macOS build has no hover details yet.
 
 ## Troubleshooting
 

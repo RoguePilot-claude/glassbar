@@ -16,12 +16,14 @@ pub struct Meter {
     pub values: Vec<(String, u32)>,
     /// Temperature warning: replaces the label (in the warning colour) and colours the border.
     pub warn: Option<String>,
+    /// The programs using the most at each sample, lined up with the history (tops.rs).
+    pub tops: crate::tops::Ring,
 }
 
 impl Meter {
     pub fn new(id: &str, label: &str, n: usize) -> Meter {
         Meter { id: id.into(), label: label.into(), icon: label.eq_ignore_ascii_case("icon"), is_rate: false,
-                series: Vec::new(), head: 0, n, values: Vec::new(), warn: None }
+                series: Vec::new(), head: 0, n, values: Vec::new(), warn: None, tops: Default::default() }
     }
     pub fn add(&mut self, color: u32, width: f32) -> &mut Series {
         self.series.push(Series { data: vec![0.0; self.n], color, fill: true, line: true, width });
